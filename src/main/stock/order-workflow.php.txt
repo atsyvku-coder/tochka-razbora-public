@@ -1,0 +1,260 @@
+<?php
+declare(strict_types=1);
+
+function tr_order_workflow_reference(mixed $kind, mixed $id): array {
+    if (!in_array($kind, ['stock','deal'], true) || !stock_photo_id($id)) {
+        throw new InvalidArgumentException('Выберите существующий заказ или ручную сделку.');
+    }
+    return [$kind, $id];
+}
+
+function tr_order_workflow_source(PDO $db, string $kind, string $id): array {
+    $seed = warehouse_catalog_document($db, $kind === 'stock' ? 'stockOrders' : 'deals', $id);
+    if (!$seed) throw new OutOfBoundsException('Запись заказа не найдена.');
+    if ($kind === 'deal') return ['key'=>hash('sha256','deal'."\0".$id),'lines'=>[$id=>$seed],'inbox'=>[]];
+
+    $platform = $seed['platform'] ?? null;
+    $ref = $seed['ref'] ?? null;
+    if (!in_array($platform,['ozon','ym','avito'],true) || !is_string($ref) || $ref === '') {
+        throw new DomainException('У заказа нет подтверждённого номера отправления.');
+    }
+    $query = $db->prepare("SELECT id,data FROM docs WHERE collection='stockOrders'
+        AND json_extract(data,'$.platform')=? AND json_extract(data,'$.ref')=? ORDER BY id");
+    $query->execute([$platform,$ref]);
+    $lines = [];
+    foreach ($query as $row) $lines[$row['id']] = json_decode($row['data'],true,64,JSON_THROW_ON_ERROR);
+
+    $inbox = [];
+    if (warehouse_catalog_has_table($db,'order_inbox')) {
+        $query = $db->prepare('SELECT order_id,route,reason,phase,qty FROM order_inbox
+            WHERE platform=? AND reference=? ORDER BY item_key');
+        $query->execute([$platform,$ref]);
+        $inbox = $query->fetchAll(PDO::FETCH_ASSOC);
+    }
+    return ['key'=>hash('sha256','stock'."\0".$platform."\0".$ref),'lines'=>$lines,'inbox'=>$inbox];
+}
+
+function tr_order_workflow_reservation_epochs(PDO $db, array $units): array {
+    if (!$units) return [];
+    $marks = implode(',',array_fill(0,count($units),'?'));
+    $query = $db->prepare("SELECT id, json_extract(data,'$.doc') AS unit FROM docs WHERE rowid IN (
+        SELECT MAX(rowid) FROM docs WHERE collection='log'
+        AND json_extract(data,'$.col')='parts' AND json_extract(data,'$.doc') IN ($marks)
+        AND (json_type(data,'$.ch.status') IS NOT NULL OR json_type(data,'$.ch.qty') IS NOT NULL
+            OR json_type(data,'$.ch.dealId') IS NOT NULL)
+        GROUP BY json_extract(data,'$.doc')
+    )");
+    $query->execute($units);
+    return array_column($query->fetchAll(PDO::FETCH_ASSOC),'id','unit');
+}
+
+function tr_order_workflow_snapshot(PDO $db, string $kind, string $id): array {
+    $source = tr_order_workflow_source($db,$kind,$id);
+    $lines = $source['lines'];
+    $record = warehouse_catalog_document($db,'orderWorkflow',$source['key']);
+    $issues = [];
+    $units = $fingerprints = [];
+    $allReserved = $allShipped = true;
+    $total = 0;
+    foreach ($lines as $lineId=>$line) {
+        $stage = $kind === 'stock' ? ($line['state'] ?? '') : ($line['stage'] ?? '');
+        $reserved = in_array($stage,$kind === 'stock' ? ['reserved'] : ['reserve','paid'],true);
+        $shipped = in_array($stage,$kind === 'stock' ? ['shipped','sold'] : ['ship','done'],true);
+        $allReserved = $allReserved && $reserved;
+        $allShipped = $allShipped && $shipped;
+        $fingerprints[$lineId] = [$reserved ? 'reserved' : $stage,$line['partIds'] ?? null,$line['qty'] ?? null,$line['error'] ?? null];
+        if ($kind === 'stock' && !empty($line['error'])) $issues[] = 'По заказу есть расхождение, требующее сверки.';
+
+        $partIds = $line['partIds'] ?? null;
+        if (!is_array($partIds) || !array_is_list($partIds) || !$partIds || count($partIds)>500) {
+            $issues[] = 'В заказе нет подтверждённого состава.';
+            continue;
+        }
+        $lineQuantity = 0;
+        foreach ($partIds as $partId) {
+            if (!stock_photo_id($partId) || isset($units[$partId]) || count($units)>=500) {
+                $issues[] = 'Состав заказа содержит повтор или не определён однозначно.';
+                continue;
+            }
+            $part = warehouse_catalog_document($db,'parts',$partId);
+            $qty = $part ? warehouse_catalog_units($part) : 0;
+            $orderId = (string)($part['stockOrderId'] ?? '');
+            $dealId = (string)($part['dealId'] ?? '');
+            $partStatus = $part['status'] ?? '';
+            $partShipped = ($part['orderShipped'] ?? false) === true;
+            $bound = $kind === 'stock' ? $orderId===$lineId && $dealId==='' : $dealId===$lineId && $orderId==='';
+            $expected = in_array($stage,['sold','done'],true) ? 'sold' : 'reserved';
+            $art = (string)($part['art'] ?? '');
+            if (!$bound || $qty<1 || $partStatus!==$expected || $partShipped!==$shipped || !empty($part['avitoStockHold']) ||
+                ($kind==='stock' && $art!==(string)($line['art'] ?? ''))) {
+                $issues[] = 'Складской резерв не подтверждает текущий состав заказа.';
+                continue;
+            }
+            $lineQuantity += $qty;
+            $units[$partId] = ['id'=>$partId,'lineId'=>$lineId,'art'=>$art,'name'=>(string)($part['tname'] ?? ''),
+                'placeId'=>(string)($part['placeId'] ?? ''),'location'=>stock_part_cell($db,$part),'qty'=>$qty,'scannedAt'=>null];
+            $fingerprints[$lineId][] = [$partId,$qty,$art,$partStatus,$partShipped,$part['reservedAt'] ?? null,
+                $part['soldAt'] ?? null];
+        }
+        $total += $lineQuantity;
+        if ($kind==='stock' && ($lineQuantity<1 || $lineQuantity!==(int)($line['qty'] ?? 0))) {
+            $issues[] = 'Количество в заказе расходится со складскими позициями.';
+        }
+    }
+    $accountedLines = [];
+    foreach ($source['inbox'] as $entry) {
+        $lineId = $entry['order_id'] ?? '';
+        if (($entry['route'] ?? '')!=='managed' || !isset($lines[$lineId]) || isset($accountedLines[$lineId]) ||
+            !in_array($entry['reason'] ?? '',['','historical_review','rollback_review'],true) ||
+            in_array($entry['phase'] ?? '',['cancelled','returning','partial-return'],true) ||
+            (int)($entry['qty'] ?? 0)!==(int)($lines[$lineId]['qty'] ?? 0)) {
+            $issues[] = 'В отправлении есть позиция без подтверждённого складского учёта. Сначала сверьте заказ.';
+            break;
+        }
+        $accountedLines[$lineId] = true;
+    }
+    $reserved = $allReserved && !$issues && $total>0;
+    $shipped = $allShipped && !$issues && $total>0;
+    $reason = $issues[0] ?? '';
+    $singleUnits = count($units)===$total;
+    if (!$reason && $reserved && !$singleUnits) $reason = 'Для каждой забронированной штуки нужна отдельная складская этикетка.';
+    if (!$reason && !$reserved && !$shipped) $reason = 'Текущий этап заказа не подтверждает резерв или отгрузку.';
+    $canScan = $reserved && $singleUnits;
+    $epochs = tr_order_workflow_reservation_epochs($db,array_keys($units));
+    ksort($epochs,SORT_STRING);
+    $version = hash('sha256',json_encode([$source['key'],$fingerprints,$epochs,$source['inbox']],JSON_THROW_ON_ERROR));
+    $marks = $canScan && ($record['packVersion'] ?? null)===$version ? ($record['scans'] ?? []) : [];
+    $scanned = 0;
+    foreach ($units as $partId=>&$unit) {
+        $unit['scannedAt'] = $marks[$partId] ?? null;
+        if ($unit['scannedAt']!==null) $scanned++;
+    }
+    unset($unit);
+    $shipment = $record['shipment'] ?? [];
+    $staffId = $shipment['staffId'] ?? null;
+    $view = [
+        'kind'=>$kind,'id'=>$id,'version'=>$version,'reason'=>$reason,'units'=>array_values($units),'scanned'=>$scanned,
+        'total'=>$total,'canScan'=>$canScan,'canAttribute'=>$shipped && $staffId===null,'duplicate'=>false,
+        'status'=>match (true) {
+            $shipped=>'shipped',
+            !$canScan=>'unavailable',
+            $scanned===$total=>'packed',
+            $scanned>0=>'partial',
+            default=>'pending',
+        },
+        'shipment'=>['confirmed'=>$shipped,'staffId'=>$staffId,'staffName'=>$shipment['staffName'] ?? null,
+            'recordedAt'=>$shipment['recordedAt'] ?? null],
+    ];
+    return [$view,$source['key'],$record,$marks];
+}
+
+function tr_order_workflow_update(PDO $db, array $input): array {
+    [$kind,$id] = tr_order_workflow_reference($input['kind'] ?? null,$input['id'] ?? null);
+    $version = $input['version'] ?? null;
+    if (!is_string($version) || !preg_match('/^[a-f0-9]{64}$/D',$version)) {
+        throw new InvalidArgumentException('Откройте актуальный заказ перед подтверждением.');
+    }
+    $action = $input['action'] ?? null;
+    if (!in_array($action,['scan','attribute-shipment'],true)) throw new InvalidArgumentException('Неизвестное действие с заказом.');
+
+    return stock_transaction($db,static function()use($db,$input,$kind,$id,$version,$action): array {
+        [$view,$key,$record,$marks] = tr_order_workflow_snapshot($db,$kind,$id);
+        if ($action==='attribute-shipment') {
+            $staffId = $input['staffId'] ?? null;
+            if (!stock_photo_id($staffId)) throw new InvalidArgumentException('Выберите сотрудника.');
+            if ($existing = $view['shipment']['staffId']) {
+                if ($existing!==$staffId) throw new DomainException('Для этого отправления сотрудник уже записан.');
+                return array_replace($view,['duplicate'=>true]);
+            }
+        }
+        if (!hash_equals($view['version'],$version)) throw new DomainException('Заказ или складской резерв изменился. Обновите карточку.');
+
+        if ($action==='scan') {
+            $code = $input['code'] ?? null;
+            if (!is_string($code) || !preg_match('/^TR1U([A-Za-z0-9_-]{1,128})$/D',trim($code),$match)) {
+                throw new InvalidArgumentException('Сканируйте QR-код складского экземпляра.');
+            }
+            if (!$view['canScan']) throw new DomainException($view['reason'] ?: 'Сборка доступна только для действующего резерва.');
+            $partId = stock_unit_canonical($db,$match[1]);
+            if (!in_array($partId,array_column($view['units'],'id'),true)) throw new DomainException('Эта этикетка не относится к резерву заказа.');
+            if (isset($marks[$partId])) return array_replace($view,['duplicate'=>true]);
+            $record['packVersion'] = $version;
+            $record['scans'] = $marks+[$partId=>gmdate(DATE_ATOM)];
+        } else {
+            if (!$view['canAttribute']) throw new DomainException($view['reason'] ?: 'Сначала нужна подтверждённая отгрузка.');
+            $staff = warehouse_catalog_document($db,'staff',$staffId);
+            $staffName = $staff['name'] ?? null;
+            if (!is_string($staffName) || trim($staffName)==='') throw new DomainException('Сотрудник не найден в справочнике.');
+            $record['shipment'] = ['staffId'=>$staffId,'staffName'=>$staffName,'recordedAt'=>gmdate(DATE_ATOM)];
+        }
+        $record['sourceKind']=$kind;
+        $record['sourceId']=$id;
+        stock_save_document($db,'orderWorkflow',$key,$record);
+        return tr_order_workflow_snapshot($db,$kind,$id)[0];
+    });
+}
+
+function tr_order_workflow_progress(PDO $db,array $documents): array {
+    $result = ['stock'=>[],'deal'=>[]];
+    $active = $recorded = [];
+    foreach ($documents as $row) {
+        $data = $row['data'];
+        if ($row['collection']==='stockOrders' && ($data['state'] ?? '')==='reserved') $active['stock'][$row['id']]=true;
+        if ($row['collection']==='deals' && in_array($data['stage'] ?? '',['reserve','paid'],true)) $active['deal'][$row['id']]=true;
+        if ($row['collection']==='orderWorkflow' && !empty($data['scans'])) $recorded[]=$data;
+    }
+    if (!$active || !$recorded) return array_map(static fn(array $rows)=>(object)$rows,$result);
+    $db->beginTransaction();
+    try {
+        foreach ($recorded as $record) {
+            $kind=$record['sourceKind'] ?? '';
+            $id=$record['sourceId'] ?? '';
+            if (!is_string($kind) || !is_string($id) || !isset($active[$kind][$id])) continue;
+            try { [$view]=tr_order_workflow_snapshot($db,$kind,$id); }
+            catch (DomainException | OutOfBoundsException) { continue; }
+            if (!$view['canScan'] || !$view['scanned']) continue;
+            $progress=array_intersect_key($view,array_fill_keys(['status','scanned','total','version'],true));
+            foreach ($view['units'] as $unit) $result[$kind][$unit['lineId']]=$progress;
+        }
+        $db->commit();
+    } catch (Throwable $error) {
+        $db->rollBack();
+        throw $error;
+    }
+    return array_map(static fn(array $rows)=>(object)$rows,$result);
+}
+
+function tr_order_workflow_endpoint(string $csrf): void {
+    header('X-Content-Type-Options: nosniff');
+    $method = $_SERVER['REQUEST_METHOD'] ?? '';
+    try {
+        if ($method==='GET') {
+            [$kind,$id] = tr_order_workflow_reference($_GET['kind'] ?? null,$_GET['id'] ?? null);
+            $db = warehouse_catalog_reader();
+            if (!$db) { stock_json(503,['error'=>'Складская база недоступна.']); return; }
+            $db->beginTransaction();
+            $view = tr_order_workflow_snapshot($db,$kind,$id)[0];
+            $db->commit();
+            stock_json(200,$view); return;
+        }
+        if ($method!=='POST') { stock_json(405,['error'=>'Метод недоступен.']); return; }
+        if (!hash_equals($csrf,(string)($_SERVER['HTTP_X_STOCK_CSRF'] ?? ''))) {
+            stock_json(403,['error'=>'Сессия устарела. Обновите страницу.']); return;
+        }
+        if (strtolower(trim(explode(';',(string)($_SERVER['CONTENT_TYPE'] ?? ''),2)[0]))!=='application/json') {
+            stock_json(415,['error'=>'Ожидается JSON.']); return;
+        }
+        $raw = file_get_contents('php://input',false,null,0,8193);
+        if ($raw===false || strlen($raw)>8192) { stock_json(413,['error'=>'Размер запроса превышает 8 КБ.']); return; }
+        $input = json_decode($raw,true,16,JSON_THROW_ON_ERROR);
+        if (!is_array($input)) throw new InvalidArgumentException('Ожидается объект JSON.');
+        stock_json(200,tr_order_workflow_update(stock_db(),$input));
+    } catch (JsonException $error) { stock_json(400,['error'=>'Не удалось обработать JSON.']); }
+      catch (InvalidArgumentException $error) { stock_json(422,['error'=>$error->getMessage()]); }
+      catch (OutOfBoundsException $error) { stock_json(404,['error'=>$error->getMessage()]); }
+      catch (DomainException $error) { stock_json(409,['error'=>$error->getMessage()]); }
+      catch (Throwable $error) {
+        error_log('order workflow: '.get_class($error).' '.$error->getFile().':'.$error->getLine());
+        stock_json(503,['error'=>'Подтверждение заказа временно недоступно.']);
+    }
+}

@@ -1,0 +1,389 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__.'/revision-exchange-advice.php';
+require_once __DIR__.'/revision-publication-review.php';
+
+const REVISION_PUBLICATION_CHANNELS = ['ozon','avito','site'];
+
+function revision_publication_schema(PDO $db): void {
+    revision_review_schema($db);
+    $db->exec("CREATE TABLE IF NOT EXISTS revision_publications (
+        id TEXT PRIMARY KEY, box TEXT NOT NULL, version INTEGER NOT NULL, stage TEXT NOT NULL,
+        approved_version INTEGER, created TEXT NOT NULL, updated TEXT NOT NULL, files TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS revision_publications_box ON revision_publications(box,created);
+    CREATE TABLE IF NOT EXISTS revision_publication_rows (
+        batch TEXT NOT NULL, art TEXT NOT NULL, source TEXT NOT NULL, proposal TEXT, approved TEXT, intent TEXT,
+        PRIMARY KEY(batch,art), FOREIGN KEY(batch) REFERENCES revision_publications(id)
+    );
+    CREATE TABLE IF NOT EXISTS revision_publication_checks (
+        batch TEXT PRIMARY KEY, observed_from TEXT NOT NULL, observed_to TEXT NOT NULL
+    )");
+}
+
+function revision_publication_json(mixed $value): string {
+    return json_encode($value,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
+}
+
+function revision_publication_load(PDO $db,string $id): array {
+    $find=$db->prepare('SELECT p.*,c.observed_from AS verifiedFrom,c.observed_to AS verifiedAt
+        FROM revision_publications p LEFT JOIN revision_publication_checks c ON c.batch=p.id WHERE p.id=?');
+    $find->execute([$id]);
+    $b=$find->fetch(PDO::FETCH_ASSOC);
+    if (!$b) throw new DomainException('Партия не найдена.');
+    $rows=$db->prepare('SELECT art,source,proposal,approved FROM revision_publication_rows WHERE batch=? ORDER BY rowid');
+    $rows->execute([$id]);
+    $b['files']=json_decode($b['files'],true,16,JSON_THROW_ON_ERROR);
+    $b['version']=(int)$b['version'];
+    $b['sourceVersion']=1;
+    $b['approvalVersion']=$b['approved_version']===null?null:(int)$b['approved_version'];
+    unset($b['approved_version']);
+    $b['articles']=$b['sourceRows']=$b['proposal']=$b['approved']=[];
+    foreach($rows as $record) {
+        $b['articles'][]=$record['art'];
+        $b['sourceRows'][]=json_decode($record['source'],true,64,JSON_THROW_ON_ERROR);
+        foreach (['proposal','approved'] as $key) {
+            if ($record[$key]!==null) $b[$key][]=json_decode($record[$key],true,64,JSON_THROW_ON_ERROR);
+        }
+    }
+    $b['results']=in_array($b['stage'],['publishing','complete'],true)?revision_channel_results($db,$id):[];
+    return $b;
+}
+
+function revision_publication_batches(PDO $db,string $box): array {
+    $q=$db->prepare('SELECT id FROM revision_publications WHERE box=? ORDER BY created DESC,rowid DESC');
+    $q->execute([$box]);
+    $batches=[];
+    foreach ($q->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $b=revision_publication_load($db,$id);
+        revision_review_attach($db,$b);
+        unset($b['sourceRows']);
+        $batches[]=$b;
+    }
+    return $batches;
+}
+
+function revision_publication_approval(array $batch): array {
+    if (!$batch['approved'] || $batch['approvalVersion']===null) throw new DomainException('Сначала согласуйте товары и каналы.');
+    return ['batch'=>$batch['id'],'version'=>(string)$batch['approvalVersion'],'rows'=>$batch['approved']];
+}
+
+function revision_publication_articles(mixed $values): array {
+    if (!is_array($values)||!array_is_list($values)||!$values||count($values)>500) {
+        throw new InvalidArgumentException('Выберите от одного до 500 артикулов.');
+    }
+    $unique=[];
+    foreach ($values as $art) {
+        if (!is_string($art)||!preg_match('/^[0-9]{1,12}$/D',$art)||isset($unique[$art])) {
+            throw new InvalidArgumentException('Проверьте номера и повторы артикулов.');
+        }
+        $unique[$art]=$art;
+    }
+    return array_values($unique);
+}
+
+function revision_publication_start(PDO $db,array $input): array {
+    $box=$input['box']??'';
+    if (!is_string($box)||$box===''||strlen($box)>128) throw new InvalidArgumentException('Укажите коробку.');
+    $articles=revision_publication_articles($input['articles']??null);
+    $inventory=revision_publication_inventory($db,$box);
+    $id=bin2hex(random_bytes(16));
+    $time=gmdate('c');
+    $db->prepare("INSERT INTO revision_publications(id,box,stage,version,created,updated) VALUES(?,?,'draft',1,?,?)")
+        ->execute([$id,$box,$time,$time]);
+    $insert=$db->prepare('INSERT INTO revision_publication_rows(batch,art,source) VALUES(?,?,?)');
+    foreach ($articles as $art) {
+        $row=$inventory[$art]??null;
+        if (!$row||!$row['checked']||empty($row['unitIds'])) throw new DomainException('В закрытой ведомости отсутствует экземпляр '.$art.'.');
+        $insert->execute([$id,$art,revision_publication_json($row)]);
+    }
+    return revision_publication_load($db,$id);
+}
+
+function revision_publication_text(mixed $value,int $limit,string $name): string {
+    if (!is_string($value)||mb_strlen($value,'UTF-8')>$limit||str_contains($value,"\0")) {
+        throw new InvalidArgumentException('Некорректное поле «'.$name.'».');
+    }
+    return trim($value);
+}
+
+function revision_publication_content(array $row,bool $approving): array {
+    $title=revision_publication_text($row['title']??'',500,'Название');
+    if ($title==='') throw new InvalidArgumentException('Укажите название для артикула '.$row['art'].'.');
+    $description=revision_publication_text($row['description']??'',20000,'Описание');
+    $pn=revision_publication_text($row['pn']??'',1000,'Партномер');
+    $channels=$row['channels']??[];
+    if (!is_array($channels)||!array_is_list($channels)||count($channels)>4||($approving&&!$channels)) {
+        throw new InvalidArgumentException('Проверьте выбранные каналы.');
+    }
+    $seen=[];
+    foreach ($channels as $channel) {
+        if (!in_array($channel,REVISION_PUBLICATION_CHANNELS,true)||isset($seen[$channel])) throw new InvalidArgumentException('Неизвестный или повторный канал.');
+        $seen[$channel]=true;
+    }
+    $prices=$row['prices']??[];
+    if (!is_array($prices)||array_diff(array_keys($prices),REVISION_PUBLICATION_CHANNELS)) throw new InvalidArgumentException('Проверьте цены каналов.');
+    foreach ($prices as $channel=>$value) {
+        if ($value===null || $value==='') { unset($prices[$channel]); continue; }
+        if ((!is_int($value)&&!is_float($value)&&!is_string($value))||!preg_match('/^\d{1,8}(?:\.\d{1,2})?$/D',(string)$value)||(float)$value<=0) {
+            throw new InvalidArgumentException('Недопустимая цена для '.$channel.'.');
+        }
+        $number=(float)$value;
+        if ($approving && in_array($channel,$channels,true) && in_array($channel,['site','avito'],true) && floor($number)!==$number) {
+            throw new DomainException('Для сайта и Авито укажите цену в целых рублях.');
+        }
+        $prices[$channel]=floor($number)===$number?(int)$number:$number;
+    }
+    if ($approving && array_diff($channels,array_keys($prices))) throw new DomainException('Согласуйте цену каждого выбранного канала.');
+    $attributes=[];
+    $fields=$row['attributes']??[];
+    if (!is_array($fields)||count($fields)>150) throw new InvalidArgumentException('Проверьте характеристики.');
+    foreach ($fields as $key=>$value) {
+        $name=revision_publication_text($key,160,'Характеристика');
+        if ($name===''||isset($attributes[$name])||is_bool($value)||!is_scalar($value)) throw new InvalidArgumentException('Некорректная характеристика.');
+        $attributes[$name]=revision_publication_text((string)$value,2000,$name);
+    }
+    $list=$row['compatibility']??[];
+    if (!is_array($list)||!array_is_list($list)||count($list)>100) throw new InvalidArgumentException('Проверьте совместимость.');
+    $compatibility=[];
+    foreach ($list as $item) {
+        if (!is_array($item)) throw new InvalidArgumentException('Проверьте подтверждение совместимости.');
+        $model=revision_publication_text($item['model']??'',250,'Модель');
+        $source=revision_publication_text($item['source']??'',1500,'Источник совместимости');
+        if ($model===''||$source==='') throw new DomainException('Укажите модель и источник для каждой совместимости.');
+        $compatibility[]=compact('model','source');
+    }
+    $site=$row['seo']??[];
+    if (!is_array($site)) throw new InvalidArgumentException('Проверьте SEO-данные.');
+    $seo=['title'=>revision_publication_text($site['title']??'',500,'SEO-заголовок'),
+        'description'=>revision_publication_text($site['description']??'',2000,'SEO-описание')];
+    $extra=[];
+    if (!$approving && array_key_exists('advice',$row)) $extra['advice']=revision_exchange_advice($row['advice']);
+    return ['art'=>$row['art']]+$extra+compact('title','description','pn','attributes','compatibility','seo','prices','channels');
+}
+
+function revision_publication_rows(mixed $rows,array $articles,bool $approving): array {
+    if (!is_array($rows)||!array_is_list($rows)||!$rows||count($rows)>count($articles)) throw new InvalidArgumentException('Проверьте строки выбранной партии.');
+    $out=[];
+    foreach ($rows as $row) {
+        if (!is_array($row)||!in_array($row['art']??null,$articles,true)||isset($out[$row['art']])) {
+            throw new DomainException('Лишний, неизвестный или повторный артикул.');
+        }
+        $out[$row['art']]=revision_publication_content($row,$approving);
+    }
+    return $out;
+}
+
+function revision_publication_expect(array $b,array $input,array $stages): void {
+    if (!in_array($b['stage'],$stages,true)||(string)($input['version']??'')!==(string)$b['version']) {
+        throw new DomainException('Этап или версия партии изменились. Обновите ведомость.');
+    }
+}
+
+function revision_publication_advance(PDO $db,array $b,string $stage,?int $approvedVersion=null,?array $files=null): array {
+    $save=$db->prepare('UPDATE revision_publications SET stage=?,version=version+1,updated=?,approved_version=?,files=? WHERE id=? AND version=?');
+    $save->execute([$stage,gmdate('c'),$approvedVersion,revision_publication_json($files??$b['files']),$b['id'],$b['version']]);
+    if ($save->rowCount()!==1) throw new DomainException('Версия партии изменилась.');
+    return revision_publication_load($db,$b['id']);
+}
+
+function revision_publication_save_rows(PDO $db,string $id,array $rows,bool $approved): void {
+    $column=$approved?'approved':'proposal';
+    $db->prepare("UPDATE revision_publication_rows SET $column=NULL WHERE batch=?")->execute([$id]);
+    $q=$db->prepare("UPDATE revision_publication_rows SET $column=? WHERE batch=? AND art=?");
+    foreach ($rows as $art=>$row) $q->execute([revision_publication_json($row),$id,$art]);
+}
+
+function revision_publication_check_units(array $source,array $live,bool $sale): array {
+    $previousCost=$source['cost']??null;
+    $currentCost=$live['cost']??null;
+    $sameCost=$previousCost===$currentCost||(is_numeric($previousCost)&&is_numeric($currentCost)&&(float)$previousCost===(float)$currentCost);
+    if (!$live || ($source['pn']??'')!==($live['pn']??'') || ($source['title']??'')!==($live['title']??'')
+        || !$sameCost) {
+        throw new DomainException('У артикула '.$source['art'].' изменились исходные данные. Подготовьте новое задание.');
+    }
+    $before=$source['freeUnitIds'];
+    $current=$live['freeUnitIds']??[];
+    sort($before,SORT_STRING);
+    sort($current,SORT_STRING);
+    if (($sale&&!$before)||$before!==$current) throw new DomainException('Проверьте подтверждённые свободные экземпляры '.$source['art'].' и подготовьте новую партию.');
+    return $before;
+}
+
+// Keep the same freshness window used by the publication worker for its cross-channel checks.
+function revision_publication_evidence_time(array $proof,array $units,string $revision,string $listing,int $now): ?int {
+    $reported=$proof['freeUnits']??null;
+    if (!$units||$listing===''||$revision===''||($proof['id']??null)!==$listing||($proof['stockRevision']??null)!==$revision
+        ||($proof['qty']??null)!==count($units)||!is_array($reported)||!array_is_list($reported)) return null;
+    sort($reported,SORT_STRING);
+    if ($reported!==$units) return null;
+    $date=$proof['checkedAt']??null;
+    if (!is_string($date)||!preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/D',$date)) return null;
+    $timestamp=strtotime($date);
+    return $timestamp!==false&&$timestamp<=$now&&$timestamp>=$now-900?$timestamp:null;
+}
+
+function revision_publication_reconcile(PDO $db,array $b,array $sources): array {
+    $live=revision_publication_inventory($db,$b['box']);
+    $ready=true;
+    $times=[];
+    $now=time();
+    foreach ($b['approved'] as $row) {
+        $art=$row['art'];
+        $verified=array_filter($row['channels'],static fn($ch)=>($b['results'][$art][$ch]['state']??'')==='verified');
+        if (count($verified)!==count($row['channels'])) $ready=false;
+        if (!$verified) continue;
+
+        $pool=revision_channel_pool($db,$art)??[];
+        $units=array_map('strval',array_keys($pool));
+        sort($units,SORT_STRING);
+        $contribution=array_intersect($sources[$art]['freeUnitIds'],$live[$art]['freeUnitIds']??[],$units);
+        $rev=$db->prepare('SELECT revision FROM stock_sync WHERE art=?');
+        $rev->execute([$art]);
+        $revision=(string)$rev->fetchColumn();
+        $routes=$db->prepare('SELECT channel,listing,units FROM revision_channel_routes WHERE art=?');
+        $routes->execute([$art]);
+        $routes=array_column($routes->fetchAll(PDO::FETCH_ASSOC),null,'channel');
+        foreach ($verified as $ch) {
+            $route=$routes[$ch]??[];
+            $allowed=json_decode($route['units']??'[]',true,32,JSON_THROW_ON_ERROR);
+            $time=$contribution && is_array($allowed) && !array_diff($units,$allowed)
+                ? revision_publication_evidence_time($b['results'][$art][$ch],$units,$revision,(string)($route['listing']??''),$now) : null;
+            if ($time===null) {
+                revision_channel_request_recheck($db,$b['id'],$art,$ch);
+                $ready=false;
+            } else $times[]=$time;
+        }
+    }
+    if (!$ready||!$times) {
+        if ($b['stage']==='complete') return revision_publication_advance($db,$b,'publishing',$b['approvalVersion']);
+        return revision_publication_load($db,$b['id']);
+    }
+    $from=gmdate('c',min($times));
+    $to=gmdate('c',max($times));
+    if ($b['verifiedFrom']===$from&&$b['verifiedAt']===$to&&$b['stage']==='complete') return $b;
+    $db->prepare('INSERT INTO revision_publication_checks(batch,observed_from,observed_to) VALUES(?,?,?)
+        ON CONFLICT(batch) DO UPDATE SET observed_from=excluded.observed_from,observed_to=excluded.observed_to')
+        ->execute([$b['id'],$from,$to]);
+    return revision_publication_advance($db,$b,'complete',$b['approvalVersion']);
+}
+
+function revision_publication_require_sales_channels(array $batch): void {
+    foreach ($batch['approved'] as $row) {
+        if (array_diff($row['channels'],REVISION_PUBLICATION_CHANNELS)) {
+            throw new DomainException('Партия включает Яндекс Маркет. Согласуйте товары заново без Маркета.');
+        }
+    }
+}
+
+function revision_publication_operation(PDO $db,array $input,array $uploads=[]): array {
+    revision_publication_schema($db);
+    $action=$input['action']??'';
+    $id=$input['id']??'';
+    if (!is_string($id)) throw new InvalidArgumentException('Некорректный номер партии.');
+    $received=null;
+    if ($action==='final') {
+        $before=revision_publication_load($db,$id);
+        revision_publication_expect($before,$input,['approved']);
+        revision_publication_require_sales_channels($before);
+        $result=$uploads['result']??null;
+        if (!is_string($result)||$result==='') throw new InvalidArgumentException('Приложите итоговый файл JSON.');
+        unset($uploads['result']);
+        $photos=[];
+        foreach ($before['approved'] as $row) {
+            if ($row['workbooks']) $photos[$row['art']]=revision_exchange_task_photos($db,$id,(string)$before['sourceVersion'],$row['art']);
+        }
+        $received=revision_exchange_receive($id,(string)$before['approvalVersion'],$before['approved'],$result,$uploads,$photos);
+    }
+    return stock_transaction($db,static function()use($db,$input,$id,$action,$received):array {
+        if ($action==='start') return revision_publication_start($db,$input);
+        $b=revision_publication_load($db,$id);
+        $sources=array_column($b['sourceRows'],null,'art');
+        switch ($action) {
+        case 'proposal':
+            revision_publication_expect($b,$input,['draft','proposed','approved']);
+            if (($input['batch']??'')!==$id||(string)($input['sourceVersion']??'')!==(string)$b['sourceVersion']) {
+                throw new DomainException('Предложение относится к другому заданию.');
+            }
+            $rows=revision_publication_rows($input['rows']??null,$b['articles'],false);
+            if ($b['proposal'] && $rows===array_column($b['proposal'],null,'art')) return $b;
+            if ($b['proposal'] && ($input['replace']??false)!==true) throw new DomainException('Подтвердите замену предложения. Черновик будет сброшен.');
+            $db->prepare('DELETE FROM revision_publication_drafts WHERE batch=?')->execute([$id]);
+            revision_publication_save_rows($db,$id,$rows,false);
+            revision_publication_save_rows($db,$id,[],true);
+            return revision_publication_advance($db,$b,'proposed',null,[]);
+        case 'review-save':
+        case 'review-preview':
+        case 'review-apply':
+            return revision_review_operation($db,$b,$input);
+        case 'approve':
+            revision_publication_expect($b,$input,['proposed','approved']);
+            $selected=revision_publication_articles($input['articles']??null);
+            $proposals=array_column($b['proposal'],'art');
+            if (array_diff($selected,$proposals)) throw new DomainException('Для выбранной позиции нет предложения.');
+            $rows=revision_publication_rows($input['rows']??null,$selected,true);
+            if (count($selected)!==count($rows)) throw new DomainException('Согласуйте каждую выбранную строку.');
+            $live=revision_publication_inventory($db,$b['box']);
+            $intentSave=$db->prepare('UPDATE revision_publication_rows SET intent=? WHERE batch=? AND art=?');
+            foreach ($rows as $art=>&$row) {
+                $part=$live[$art]??[];
+                revision_publication_check_units($sources[$art],$part,false);
+                $createChannels=$expectedIds=[];
+                $row['workbooks']=[];
+                foreach ($row['channels'] as $channel) {
+                    $view=$part['channels'][$channel]??[];
+                    if (($view['state']??'unknown')==='missing') {
+                        $createChannels[]=$channel;
+                        if ($channel==='ozon') $row['workbooks'][]=$channel;
+                    } elseif (!empty($view['id'])) $expectedIds[$channel]=(string)$view['id'];
+                }
+                $intentSave->execute([revision_publication_json(compact('createChannels','expectedIds')),$id,$art]);
+            }
+            unset($row);
+            revision_publication_save_rows($db,$id,$rows,true);
+            return revision_publication_advance($db,$b,'approved',$b['version']+1,[]);
+        case 'final':
+            revision_publication_expect($b,$input,['approved']);
+            $live=revision_publication_inventory($db,$b['box']);
+            foreach ($b['approved'] as $row) {
+                $source=$sources[$row['art']];
+                revision_publication_check_units($source,$live[$row['art']]??[],false);
+                revision_publication_apply_enrichment($db,$row['art'],$source['unitIds'],$row,$b['id']);
+            }
+            return revision_publication_advance($db,$b,'ready',$b['approvalVersion'],$received['files']);
+        case 'publish':
+            revision_publication_expect($b,$input,['ready']);
+            revision_publication_require_sales_channels($b);
+            $live=revision_publication_inventory($db,$b['box']);
+            $intentRead=$db->prepare('SELECT intent FROM revision_publication_rows WHERE batch=? AND art=?');
+            foreach ($b['approved'] as $row) {
+                $art=$row['art'];
+                $source=$sources[$art];
+                $current=$live[$art]??[];
+                $units=revision_publication_check_units($source,$current,true);
+                $intentRead->execute([$id,$art]);
+                $intent=json_decode($intentRead->fetchColumn(),true,16,JSON_THROW_ON_ERROR);
+                foreach ($row['channels'] as $ch) {
+                    $view=$current['channels'][$ch]??[];
+                    if (($view['state']??'unknown')==='missing'&&!in_array($ch,$intent['createChannels'],true)) {
+                        throw new DomainException('Исчезла карточка '.$art.' на '.$ch.'. Проверьте привязку и подготовьте новую партию.');
+                    }
+                    if (!empty($intent['expectedIds'][$ch])&&!empty($view['id'])&&(string)$view['id']!==$intent['expectedIds'][$ch]) {
+                        throw new DomainException('Изменился идентификатор карточки '.$art.' на '.$ch.'. Сверьте привязку.');
+                    }
+                }
+                $content=$row+$intent+['physicalIdentity'=>['title'=>$source['title'],'pn'=>$source['pn'],'art'=>$art],
+                    'photos'=>revision_exchange_task_photos($db,$id,(string)$b['sourceVersion'],$art),'category'=>$source['category']??'',
+                    'condition'=>$source['condition']??'', 'models'=>array_column($row['compatibility'],'model')];
+                revision_channel_enqueue($db,$id,$art,$row['channels'],$units,$content);
+            }
+            return revision_publication_advance($db,$b,'publishing',$b['approvalVersion']);
+        case 'reconcile':
+            revision_publication_expect($b,$input,['publishing','complete']);
+            return revision_publication_reconcile($db,$b,$sources);
+        default:
+            throw new InvalidArgumentException('Неизвестное действие с партией.');
+        }
+    });
+}

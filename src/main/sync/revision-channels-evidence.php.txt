@@ -1,0 +1,137 @@
+<?php
+declare(strict_types=1);
+
+// Owner-facing evidence only. Never pass a normalized hint to an admission or stock writer.
+function revision_evidence_codes(string $text): array {
+    $text=mb_strtoupper($text);
+    preg_match_all('~\bREV(?:ISION)?\.?\s*[:.]?\s*([0-9]+(?:\.[0-9]+)?[A-Z]?)\b~iu',$text,$rev);
+    $text=preg_replace('~\bREV(?:ISION)?\.?\s*[:.]?\s*[0-9]+(?:\.[0-9]+)?[A-Z]?\b~iu',' ',$text);
+    preg_match_all('~(?<![A-Z0-9])(?=[A-Z0-9.-]*\d)[A-Z0-9][A-Z0-9.-]{3,}[A-Z0-9](?![A-Z0-9])~',$text,$parts);
+    $out=['revision'=>array_values(array_unique($rev[1])),'board'=>[],'cable'=>[]];
+    foreach ($parts[0] as $part) {
+        $key=str_replace(['-','.'],'',$part);
+        $out[preg_match('/^(NBX|DEFC|DC0|DD0)/',$key)?'cable':'board'][$key]=$part;
+    }
+    return $out;
+}
+
+function revision_evidence_title(string $s): array {
+    $s=mb_strtolower(str_replace(['–','‑','—'], '-', $s));
+    $s=preg_replace('~\bаудиоплат~u','плата audio ',$s);
+    $s=str_replace(['card reader','cardreader','картридер','кардридер','аудио','ё'],['reader','reader','reader','reader','audio','е'],$s);
+    $s=preg_replace('~\b(?:доп(?:олнительн\pL*)?\.?|для ноутбука|pavilion)\b~u',' ',$s);
+    preg_match('~\b(аудиоплат|плат|шлейф|разъем|петл|шарнир|динамик|кулер|радиатор|антенн|клавиатур|тачпад|рамк|камер|кабел|заглушк|топкейс|вентилятор|поддон|крышк|аккумулятор|матриц)\pL*~u',$s,$type);
+    $kind=match ($type[1]??'') {
+        'шарнир'=>'петл','кабел'=>'шлейф','вентилятор'=>'кулер','аудиоплат'=>'плат',default=>$type[1]??''
+    };
+    preg_match_all('~\b(?:hp|asus|lenovo|acer|dell|msi|apple|samsung|toshiba|honor|huawei|sony|xiaomi)\b~iu',$s,$brand);
+    preg_match_all('~(?<![a-z0-9-])(?:1[0-9]\s*-?\s*[a-z]{1,3}(?:\d{2,5}[a-z]{0,3})?|(?:dv|g|m)\d-\d{3,5}[a-z]{0,3}|(?:g|cq|x|t|k|b|e|n)\d{2,4}[a-z]{0,3}|\d{3,4}[a-z]?)(?![a-z0-9-])~i',$s,$models);
+    $models=array_values(array_unique(array_map(static fn($v)=>preg_replace('/[\s-]/','',$v),$models[0])));
+    $ports=[];
+    foreach (['usb'=>'USB','audio'=>'Audio','reader'=>'SD','\bsd\b'=>'SD'] as $pattern=>$label) {
+        if (preg_match('~'.$pattern.'~u',$s)) $ports[]=$label;
+    }
+    return [$kind,array_unique($brand[0]),$models,array_unique($ports)];
+}
+
+function revision_evidence_report(string $status,string $why,array $matches=[],array $issues=[]): array {
+    return ['status'=>$status,'reason'=>$why,'matches'=>array_values(array_unique($matches)),
+        'issues'=>array_values(array_unique($issues))];
+}
+
+function revision_binding_evidence(string $art,string $ch,array $erp,?array $rows,string $bound): array {
+    if ($rows===null) return revision_evidence_report('no_response','Нет полного ответа площадки.');
+    if (!$rows) {
+        if (!empty($erp['bindingIds'][$ch])) return revision_evidence_report('review','Сохранён ID в ERP. Проверьте прежнюю привязку и архив.');
+        if ($bound!=='') return revision_evidence_report('review','Сохранён ID '.$bound.', но карточка не вернулась. Проверьте прежний ID и архив.');
+        if ($ch==='avito') return revision_evidence_report('insufficient','В XML нет ID. Нужно проверить ручные и архивные объявления.');
+        return revision_evidence_report('missing','Поиск завершён, в использованном источнике карточка не найдена.');
+    }
+    if (count($rows)!==1) return revision_evidence_report('review','Получено несколько кандидатов. Нужен выбор владельца.');
+    $r=$rows[0]; $id=(string)($r['id']??'');
+    $bad=$same=$doubt=[];
+    if ((string)($r['art']??'')!==$art || (string)($erp['art']??$art)!==$art) $bad[]='Другой артикул в ответе или основании сверки';
+    else $same[]='Артикул '.$art;
+    $ids=array_values(array_unique(array_filter([...($erp['bindingIds'][$ch]??[]),$bound],'strlen')));
+    if (count($ids)>1) $bad[]='В ERP сохранены разные ID: '.implode(', ',$ids);
+    if ($id!=='' && $ids && !in_array($id,$ids,true)) $bad[]='Получен ID '.$id.', ожидался '.implode(', ',$ids);
+    $pinned=$id!=='' && $id!=='0' && $id!==$art && count($ids)===1 && $id===$ids[0];
+    if ($pinned) $same[]='ID '.$id;
+    $left=trim((string)($erp['title']??'')); $right=trim((string)($r['title']??''));
+    $xml=($r['titleOrigin']??'')==='xml';
+    if (!$left || !$right || $xml) {
+        return revision_evidence_report($bad?'contradiction':'insufficient',
+            $bad?implode('. ',$bad):($xml?'Авито не вернуло заголовок. Есть только текст XML.':'Нет названия ERP или площадки.'),$same,$bad);
+    }
+    [$a,$ab,$am,$ap]=revision_evidence_title($left);
+    [$b,$bb,$bm,$bp]=revision_evidence_title($right);
+    $kind=$a!=='' && $a===$b;
+    if ($a && $b && !$kind) $bad[]='Разный тип детали';
+    if ($kind) $same[]='Тип детали';
+    if ($ab && $bb && !array_intersect($ab,$bb)) $bad[]='Другая марка ноутбука';
+    if ($ab && $bb && array_intersect($ab,$bb)) $same[]='Марка '.implode(', ',array_intersect($ab,$bb));
+    if ($ap && $bp && !array_intersect($ap,$bp)) $bad[]='Разные функции платы: '.implode('+',$ap).' и '.implode('+',$bp);
+    elseif ($ap && $bp && (array_diff($ap,$bp)||array_diff($bp,$ap))) $doubt[]='Разный набор разъёмов';
+    elseif ($ap && $bp) $same[]='Разъёмы '.implode(', ',$ap);
+    $models=array_intersect($am,$bm);
+    if ($models) $same[]='Модель '.implode(', ',$models);
+    elseif ($am && $bm) {
+        $family=false;
+        foreach ($am as $e) foreach ($bm as $v) {
+            if (min(strlen($e),strlen($v))>=3 && (str_starts_with($e,$v)||str_starts_with($v,$e)) ||
+                (preg_match('/^(?:dv|m|g)\d\d{4}/',$e) && substr($e,0,3)===substr($v,0,3) && (str_ends_with($e,'000')||str_ends_with($v,'000')))) $family=true;
+        }
+        if ($family) $doubt[]='Совпадает серия, точная модель не подтверждена';
+        else $bad[]='Модель '.implode('/',$am).' не совпала с '.implode('/',$bm);
+    }
+    $pn=revision_evidence_codes((string)($erp['pn']??''));
+    $remote=revision_evidence_codes($right);
+    preg_match_all('~\b(?:P\s*/?\s*N|FRU|парт[ -]?номер)\s*[:=№#]?\s*([A-Z0-9][A-Z0-9.-]{4,})\b~iu',$right,$marked);
+    foreach ($marked[1] as $text) {
+        $key=str_replace(['-','.'],'',strtoupper($text));
+        if (!$pn['board'] || isset($pn['board'][$key]) || isset($pn['cable'][$key])) continue;
+        $uncertain=false;
+        foreach (array_keys($pn['board']+$pn['cable']) as $known) {
+            if (str_replace('B','8',(string)$known)===str_replace('B','8',$key)) $uncertain=true;
+        }
+        if ($uncertain) $doubt[]='Сверить B и 8 на фото';
+        else $bad[]='Явно указан другой PN '.$text;
+    }
+    $matched=false;
+    foreach (['board'=>'PN','cable'=>'Шлейф'] as $key=>$label) {
+        $intersection=array_intersect_key($pn[$key],$remote[$key]);
+        if ($intersection) {
+            $same[]=$label.' '.implode(', ',$intersection);
+            if ($key==='board') $matched=true;
+        }
+        foreach ($pn[$key] as $code=>$orig) {
+            foreach ($remote[$key] as $k=>$seen) {
+                if (isset($pn[$key][$k])) continue;
+                $code=(string)$code; $k=(string)$k;
+                if (str_replace('B','8',$code)===str_replace('B','8',$k)) {
+                    $doubt[]='Сверить B и 8 на фото: '.$orig.' / '.$seen;
+                } elseif (strlen($k)>=6 && strlen($code)>=6 && substr($k,0,4)===substr($code,0,4)) {
+                    if (str_starts_with($code,$k)||str_starts_with($k,$code)) $doubt[]='Неполная маркировка '.$seen;
+                    else $bad[]=$label.' отличается: '.$orig.' / '.$seen;
+                }
+            }
+        }
+        if (count($pn[$key])>count($intersection)) $doubt[]=$label.' не подтверждён: '.implode(', ',array_diff_key($pn[$key],$intersection));
+    }
+    if ($pn['revision'] && $remote['revision']) {
+        $normalize=static fn($s)=>preg_replace('/\.0$/','',$s);
+        if (!array_intersect(array_map($normalize,$pn['revision']),array_map($normalize,$remote['revision']))) $bad[]='Разные ревизии платы';
+        else $same[]='Ревизия '.implode(', ',$pn['revision']);
+    }
+    if (!empty($erp['sharedPn'])) $doubt[]='Маркировка есть и у других артикулов: '.implode(', ',$erp['sharedPn']);
+    if ($bad) return revision_evidence_report('contradiction',implode('. ',array_unique(array_merge($bad,$doubt))),$same,array_merge($bad,$doubt));
+    if (!$pn['board']) $doubt[]='Нет отдельного PN платы в ERP';
+    if (!$pinned) $doubt[]=$ch==='site' && $id===$art?'Идентификатор сайта совпадает с артикулом. Проверьте связь с экземпляром.':'Нет однозначного локального ID для сравнения';
+    if (!$kind) $doubt[]='Тип детали не установлен';
+    if (!$doubt && $matched && $kind && $pinned && ($models || ($ap && $bp && array_intersect($ap,$bp)))) {
+        return revision_evidence_report('confirmed','Подтверждены ID и независимые признаки товара. Это не допуск к продаже.',$same);
+    }
+    if (!$doubt) $doubt[]='Не хватает модели или отличительных признаков';
+    return revision_evidence_report($kind && ($pn['board']||$pinned) && ($models||$matched||array_intersect($ap,$bp))?'review':'insufficient',
+        implode('. ',array_unique($doubt)),$same,$doubt);
+}

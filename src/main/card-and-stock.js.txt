@@ -1,0 +1,184 @@
+function partEconomyPrices(part){
+  const saved=part.intakePricing?.approved||{};
+  const research=channel=>part.intakeResearch?.findLast(r=>r.field===channel+"_price"&&r.status==="confirmed")?.value;
+  return {avito:part.price||saved.avito||research("avito")||"",
+    ozon:part.ozBuyer||saved.ozon||research("ozon")||"",
+    marketplace:saved.marketplace||research("marketplace")||""};
+}
+
+function partEconomyResult(part,channel,price,snapshot,pack,{verifiedOnly=false}={}) {
+    pack=pack??partPackage(part);
+    let quote=snapshot?.quotes?.[channel];
+    const hours=(Date.now()-Date.parse(quote?.at))/3600000;
+    if(!(hours>=0&&hours<=36)||quote?.price!==intakeAmount(price))quote=null;
+    if(quote?.offer&&(!pack||Object.entries({length:"depth",width:"width",height:"height",weight:"weight"}).some(
+        ([field,input])=>quote.offer[field]!==pack[input]/(field==="weight"?1000:10))))quote=null;
+    const manual={...S.settings.intakeExpenses?.[channel]};
+    if(!verifiedOnly) {
+        const suggestion=stockPackageSuggestion(partCat(part),part.tname,part.art);
+        if(intakeAmount(manual.tax)===null)manual.tax=stockEconomyDefaults.tax;
+        if(intakeAmount(manual.packing)===null&&suggestion?.packing!==undefined&&
+            (!pack||["depth","width","height"].every(key=>pack[key]===suggestion.values[key])))manual.packing=suggestion.packing;
+    }
+    if(channel==="ozon")for(const [key,setting] of Object.entries({fee:"ozFee",acquiring:"ozAcq",logistics:"ozLog"})){
+        if(intakeAmount(manual[key])===null)manual[key]=S.settings[setting];
+    }
+    const fallback=verifiedOnly?{}:channel==="ozon"?{fee:48,acquiring:1.5,logistics:100}:channel==="avito"?{fee:10}:{};
+    const donor=verifiedOnly?S.donors.get(part.donorId):null;
+    const cost=intakeAmount(part.intakePricing?.unitCost)??(donor?.lot?(intakeAmount(donor.unitCost)||null):partCost(part));
+    const result=marketplaceEconomy(price,cost,
+      intakeAmount(part.economyMinimumProfit?.[channel])??intakeAmount(S.settings.minimumProfit?.[channel])??stockEconomyDefaults.minimumProfit,
+      manual,quote,fallback,part.economyExpenses?.[channel]);
+    return {...result,cost,tariffAt:result.lines.some(line=>["Тариф API","Диапазон API"].includes(line.source))?quote?.at:null};
+}
+
+function marketListingTitle(nm,ms,pn){
+  const brands=[...new Set(ms.map(m=>m.brand||brandOf(m.name)))];
+  const strip=m=>{const b=m.brand||brandOf(m.name);return m.name.startsWith(b+" ")?m.name.slice(b.length+1):m.name;};
+  let title=`${nm} для ноутбука`;
+  if(ms.length){const b=brands.length===1?brands[0]:"";let mods=[];for(const m of ms){const t=b?strip(m):m.name;const cand=`${title} ${b?b+" ":""}${[...mods,t].join(", ")}${pn?" "+pn:""}`;if(mods.length&&cand.length>150)break;mods.push(t);}
+    title+=` ${b?b+" ":""}${mods.join(", ")}`;}
+  if(pn)title+=" "+pn;
+  return listingWording(title);
+}
+
+function buildListing(x){
+  const strict=x.publicationStrict||x.intakeBatch;
+  const facts=strict?publicationFacts(x):null;
+  const draft=!strict&&x.listingDrafts?.avito;
+  if(draft?.title&&draft?.text)return {...draft,price:x.price,titleTruncated:false};
+  const p=partPn(x);const cat=partCat(x);const d=S.donors.get(x.donorId);
+  const ms=facts?.models||(p?(p.models||[]).map(id=>S.models.get(id)).filter(Boolean):[]);
+  if(!strict&&d&&d.modelId&&S.models.get(d.modelId)&&!ms.some(m=>m.id===d.modelId))ms.unshift(S.models.get(d.modelId));
+  const pn=facts?.numbers[0]||(p?p.pn:"");const m1=ms[0]?ms[0].name:"";
+  const tname=listingWording(x.tname)||cat;const tcat=tname;
+  const m1s=m1.split(" ").length>2?m1.split(" ").slice(1).join(" "):"";const m1t=m1.split(" ").length>3?m1.split(" ").slice(-2).join(" "):"";
+  const cands=[[tcat,m1,pn],[tcat,m1],m1s?[tcat,m1s]:[],m1t?[tcat,m1t]:[],[tcat,"для ноутбука",pn],[tcat,pn],[tcat,"для ноутбука"]].filter(a=>a.length).map(a=>a.filter(Boolean).join(" "));
+  const fittingTitle=cands.find(t=>[...t].length<=50);
+  let title=fittingTitle||[...cands[cands.length-1]].slice(0,50).join("");
+  if(m1&&title.startsWith(tcat+" "+m1)&&ms.length>1){
+    let cur=m1;const w1=m1.split(" ");
+    for(const m of ms.slice(1)){
+      const w=m.name.split(" ");let k=0;while(k<w.length-1&&k<w1.length&&w[k]===w1[k])k++;
+      const short=w.slice(k).join(" ");const next=cur+"/"+short;
+      const t2=title.replace(cur,next);
+      if([...t2].length<=50){title=t2;cur=next;}else break;
+    }
+  }
+  const brands=[...new Set(ms.map(m=>m.brand||brandOf(m.name)))];
+  const lines=[];
+  lines.push(`${tname}${pn?" "+pn:""} для ноутбуков${brands.length?" "+brands.join(", "):""}.`);
+  const nonOrig=/не оригинал|аналог/i.test((x.extra||"")+" "+(x.condition||""))||x.orig===false;
+  if(d&&!d.lot)lines.push(`С разбора ноутбука ${dName(d)}.`);
+  if(nonOrig)lines.push("Совместимая деталь (аналог).");
+  const defect=(x.defect||"").trim();
+  if(defect)lines.push(`Дефект: ${defect.replace(/\.$/,"")}.`);
+  if(x.extra){lines.push("");lines.push(x.extra.trim());}
+  if(pn){lines.push("");lines.push("Парт-номера: "+(facts?.numbers||[pn,...(p.alts||[])]).join(", "));}
+  if(p&&p.cond){lines.push("");lines.push(`Важно: ${p.cond.replace(/\.$/,"")}.`);}
+  const an=p&&(p.analogs||[]).length?p.analogs:[];
+  if(cat==="Матрица"&&an.length){lines.push("");lines.push("Подойдёт в любой ноутбук с матрицей таких же характеристик. Взаимозаменяемые модели матриц:");an.forEach(a=>lines.push("• "+a));lines.push("Сверьте модель на наклейке своей матрицы, разъём и крепления.");}
+  else if(ms.length){lines.push("");lines.push("Подходит для моделей:");ms.forEach(m=>lines.push("• "+m.name));}
+  if(x.art){lines.push("");lines.push("Артикул: "+x.art);}
+  if(S.settings.footer){let f=S.settings.footer;f=f.replace(/^Гарантия \d+[^\n]*\n?/m,"");lines.push("");lines.push(f);}
+  const text=listingWording(lines.join("\n"));
+  const hasTag=/(?<![\p{L}\p{N}_])#демомагазин(?![\p{L}\p{N}_])/iu.test(text);
+  return {title:listingWording(title),text:hasTag?text:text+"\n\n#демомагазин",price:x.price,titleTruncated:!fittingTitle};
+}
+
+function stockControlChannel(name, raw, now){
+  const ozon=name==="ozon";
+  const id=stockControlText(raw?.id);
+  const target=stockControlCount(raw?.target);
+  const sent=stockControlCount(raw?.sent);
+  const actual=stockControlCount(raw?.actual);
+  const reserved=stockControlCount(raw?.reserved);
+  const warehouseId=stockControlText(raw?.warehouseId);
+  const checkedAt=stockControlTimestamp(raw?.checkedAt);
+  const lastFbsAt=ozon?stockControlTimestamp(raw?.lastFbsAt):null;
+  const error=stockControlText(raw?.error);
+  const recent=checkedAt!==null&&checkedAt<=now&&now-checkedAt<=STOCK_CONTROL_FRESHNESS;
+  const completeFbs=ozon&&raw?.fbsVerified===true&&actual!==null&&reserved!==null&&Boolean(id&&warehouseId);
+  const overAge=checkedAt!==null&&now-checkedAt>STOCK_CONTROL_FRESHNESS;
+  const pairExpired=lastFbsAt!==null&&now-lastFbsAt>STOCK_CONTROL_FRESHNESS;
+  const stale=ozon?(raw?.stale===true||pairExpired||(overAge&&completeFbs)):(overAge&&actual!==null);
+  const observedQuantity=recent&&actual!==null&&Boolean(id);
+  const fbsVerified=completeFbs&&recent&&!stale;
+  const observed=ozon?fbsVerified:observedQuantity;
+  const avitoZero=name==="avito"&&target===0;
+  const active=raw?.active;
+  const historical=ozon&&(stale||overAge);
+  const cardStatus=historical?"":stockControlText(raw?.cardStatus)||
+    (raw?.cardStatus===undefined&&typeof active==="boolean"?(active?"Активна":"Неактивна"):"");
+  const purchasable=!historical&&recent&&id&&typeof raw?.purchasable==="boolean"?raw.purchasable:null;
+  const availabilityReason=historical?"":stockControlText(raw?.availabilityReason);
+  const activeConflict=avitoZero&&active===true;
+  const legacyConflict=recent&&target>0&&raw?.purchasable===undefined&&active===false;
+  const availabilityConflict=(target>0&&purchasable===false)||(target===0&&purchasable===true);
+  const confirmed=raw?.confirmed===true&&observed&&!error&&(!avitoZero||(active===false&&actual===0));
+  const countMismatch=observed&&target!==null&&actual!==target;
+  const mismatch=activeConflict||legacyConflict||availabilityConflict||countMismatch;
+  const sendMismatch=target!==null&&sent!==null&&sent!==target;
+  const missing=Boolean(raw)&&!id;
+  const level=error||mismatch?0:stale?1:!confirmed||sendMismatch?2:3;
+  const reasons=[];
+  if(!raw)reasons.push("Нет данных канала");
+  if(error)reasons.push(error);
+  if(missing)reasons.push("Нет ID карточки");
+  if(raw&&(ozon?!fbsVerified&&!stale&&!error:actual===null))reasons.push(ozon?"Нет подтверждённых данных FBS":"Нет фактического остатка");
+  if(raw&&actual!==null&&(checkedAt===null||checkedAt>now))reasons.push("Нет корректного времени проверки");
+  if(stale)reasons.push("Показание старше 24 ч");
+  if(lastFbsAt!==null&&lastFbsAt!==checkedAt&&!fbsVerified)
+    reasons.push("Последнее показание FBS · "+stockControlDate.format(new Date(lastFbsAt*1000))+" МСК");
+  if(activeConflict)reasons.push("Объявление активно при целевом нуле");
+  if(legacyConflict)reasons.push("Карточка неактивна при положительном остатке");
+  if(availabilityConflict&&!activeConflict)reasons.push(purchasable?"Товар доступен при целевом нуле":"Товар недоступен при положительной цели");
+  if(avitoZero&&active==null)reasons.push("Не проверена активность объявления");
+  if(countMismatch)reasons.push(actual>target?"Факт выше цели":"Факт ниже цели");
+  if(sendMismatch)reasons.push("Отправленное число отличается от цели");
+  if(observed&&!confirmed&&!reasons.length)reasons.push(ozon?"Сверка канала не завершена":"Источник не подтвердил показание");
+  return {id,target,sent,actual,reserved,warehouseId,fbsVerified,checkedAt,level,reasons,mismatch,missing,confirmed,stale,error,
+    cardStatus,purchasable,availabilityReason,availabilityConflict,checkSource:stockControlText(raw?.checkSource),
+    attemptAt:stockControlTimestamp(raw?.attemptAt),attemptQty:stockControlCount(raw?.attemptQty),
+    source:stockControlText(raw?.source),sentAt:stockControlTimestamp(raw?.sentAt),
+    url:stockControlText(raw?.url)};
+}
+
+function stockControlRows(control, quantities, warehouse){
+  const arts=new Map();
+  for(const part of S.parts.values()){
+    if(!part.art)continue;
+    const art=String(part.art);
+    if(!arts.has(art)||!part.splitFrom)arts.set(art,part);
+  }
+  const channelArticles=control?.articles??{};
+  for(const art of [...Object.keys(warehouse),...Object.keys(quantities),...Object.keys(channelArticles)]){
+    if(!arts.has(art))arts.set(art,null);
+  }
+  const now=Math.floor(Date.now()/1000);
+  return Array.from(arts,([art,part])=>{
+    const local=stockControlCount(warehouse[art]);
+    const synced=stockControlCount(quantities[art]);
+    const comparable=local!==null&&synced!==null;
+    const difference=comparable&&local!==synced;
+    const channels=STOCK_CONTROL_CHANNELS.map(([name,label])=>({name,label,...stockControlChannel(name,channelArticles[art]?.[name],now)}));
+    const level=difference?0:Math.min(...channels.map(channel=>channel.level));
+    const title=part&&(part.tname||partCat(part));
+    const pn=part&&(partPn(part)?.pn||part.pnText);
+    const search=key([art,title,pn,...channels.map(channel=>channel.id)].filter(Boolean).join(" "));
+    return {art,part,local,synced,comparable,difference,channels,level,title,pn,search};
+  }).sort((a,b)=>a.level-b.level||Number(b.difference)-Number(a.difference)||
+    (a.difference&&b.difference ? Number(b.synced===0)-Number(a.synced===0) : 0)||stockControlOrder.compare(a.art,b.art));
+}
+
+function stockControlMatches(row,state){
+  if(state==="all")return true;
+  if(state==="internal")return row.difference;
+  if(state==="attention"&&row.difference&&!F.stockControlChannel)return true;
+  return row.channels.some(channel=>{
+    if(F.stockControlChannel&&channel.name!==F.stockControlChannel)return false;
+    if(state==="attention")return channel.level<3;
+    if(state==="unconfirmed")return !channel.confirmed;
+    return Boolean(channel[state]);
+  });
+}

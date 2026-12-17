@@ -1,0 +1,624 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/revision-channels-read.php';
+require_once __DIR__.'/listing-formats.php';
+
+/** The private owner evidence is scoped to one offer and the actual source/destination warehouses.
+ * The existing sale-admission registry lives outside the web root and never comes from an AI package.
+ */
+function revision_channel_import(array $proof,string $art,array $config,int $now): string {
+    if (($proof['offerId']??null)!==$art || ($proof['issuer']??'')!=='stock-owner' ||
+        ($proof['warehouseOzon']??'')!==(string)($config['ozon_wh']??'') || empty($proof['warehouseOzon']) ||
+        (empty($proof['warehouseMarket']) && empty($proof['ozonOnly'])) ||
+        (!empty($config['ym_warehouse']) && ($proof['warehouseMarket']??'')!==(string)$config['ym_warehouse'] && empty($proof['ozonOnly'])) ||
+        ($proof['campaign']??'')!==(string)($config['ym_campaign']??'') || empty($proof['campaign']) ||
+        ($proof['business']??'')!==(string)($config['ym_business']??'') || empty($proof['business']) ||
+        !is_string($proof['reference']??null) || trim($proof['reference'])==='' ||
+        !is_int($proof['checkedAt']??null) || $proof['checkedAt']<=0 || $proof['checkedAt']>$now ||
+        ($proof['otherWritersClear']??null)!==true) {
+        throw new DomainException('Подтвердите источник запасов для этого артикула, кампании и пары складов.');
+    }
+    $mode=$proof['mode']??'';
+    if ($mode==='erp-only' && ($proof['noImport']??null)===true) return $mode;
+    if (!is_int($proof['importCompletedAt']??null) || $proof['importCompletedAt']<=0 ||
+        $proof['importCompletedAt']>$proof['checkedAt']) throw new DomainException('Нужен подтверждённый результат импорта для этого артикула.');
+    if ($mode==='sku-excluded' && ($proof['excluded']??null)===true) return $mode;
+    if ($mode==='ozon-mirror' && ($proof['exclusiveSource']??null)===true &&
+        ($proof['orderZeroVerified']??null)===true && ($proof['restockVerified']??null)===true) return $mode;
+    throw new DomainException('Источник импорта конфликтует с передачей остатка. Сначала подтвердите исключение или работу единственного источника.');
+}
+
+function revision_channel_policy(PDO $db,string $art): array {
+    $current=revision_channel_source($db,$art);
+    if ($current!==null) return $current;
+    try { return sale_admission_registry()['_revision'][$art]['marketImport']??[]; }
+    catch (DomainException) { return []; }
+}
+
+function revision_channel_guard(PDO $db,array $job,array $input,array $card,array $config,array $map,int $now,
+                                ?string $firstAvitoRef=null): string {
+    $art=$job['art']; $channel=$job['channel'];
+    if (empty($config['enabled']) || !empty($config['dry'])) throw new DomainException('Штатный обмен отключён или работает в режиме проверки.');
+    if (sale_admission_has_table($db) && sale_admission_get($db,$art,true)) throw new DomainException('Артикул уже закреплён за отдельным допуском.');
+    if (in_array($card['state'],['archived','conflict','unknown'],true)) throw new DomainException($card['reason']?:$card['label']);
+    if ($channel!=='site' && revision_channel_pool($db,$art,'site')===null) {
+        $website=revision_channel_site($db,$art);
+        if ($website && !empty($website[0]['ready']) && $website[0]['qty']>0) {
+            throw new DomainException('У сайта уже открыта продажа без поштучного резерва. Подключите сайт в согласованной партии.');
+        }
+    }
+    revision_channel_peers($db,$job,$input,$config,$map,$now,true);
+    $free=revision_channel_free($db,$art,$input['units']);
+    if (!$free || count($free)!==count($input['units'])) throw new DomainException('Состав, адрес, доступность или резерв подтверждённых экземпляров изменились.');
+    $state=jload('state',[]);
+    $outstanding = ($state['pending_stocks'][$art] ?? []) + ($state['stock_dispatch'][$art] ?? []);
+    if (market_sales_paused($config)) unset($outstanding['ym']);
+    if ($outstanding) throw new RuntimeException('Ожидается сверка предыдущей передачи остатка.');
+    if (!empty($card['otherStock'])) throw new DomainException('Площадка сообщает резерв или другой склад.');
+    foreach (['ozon','ym','avito_operational'] as $name) {
+        if ($name==='ym' && market_sales_paused($config)) continue;
+        if ($name==='avito_operational' && $channel!=='avito' && empty($map[$art]['avito'])) continue;
+        $poll=$state['last_poll'][$name]??0;
+        if (!is_int($poll) || $poll<$now-900 || $poll>$now) throw new DomainException('Нет свежего полного опроса заказов '.$name.'.');
+    }
+    $listing=$channel==='avito' && $card['id']!==''?$card['id']:null;
+    // Keep the article, alias and outage checks. Only the exact row being reserved below
+    // can be handled separately from the ordinary listing-level admission check.
+    if ($listing!==null && $firstAvitoRef!==null && order_inbox_pending_avito($db,$listing,$now)===$firstAvitoRef) {
+        $listing=null;
+    }
+    sale_admission_check_inbox($db,$art,$map,$listing);
+    if ($channel==='avito' && (!is_int($config['avito_operational_t0']??null) ||
+        ($state['avito_operational_t0']??null)!==$config['avito_operational_t0'])) {
+        throw new DomainException('Не подтверждён рабочий маршрут регистрации заказов Авито.');
+    }
+    $p=$map[$art]??[];
+    $holds=$p['sale_hold']??[];
+    if (market_sales_paused($config)) unset($holds['ym']);
+    if (in_array('unknown',$holds,true) ||
+        (string)($p['offer_ids'][$channel]??$art)!==$art ||
+        ($card['id']!=='' && isset($p['sale_ids'][$channel]) && (string)$p['sale_ids'][$channel]!==$card['id'])) {
+        throw new DomainException('Сохранённая привязка или незавершённая отправка требует сверки.');
+    }
+    if (!in_array($channel,['ozon','ym'],true)) return 'erp-only';
+    $mode=revision_channel_proven_source($db,$art,$channel,$config,$now);
+    if ($mode==='ozon-mirror' && $channel==='ym' &&
+        (empty($map[$art]['revision_routes']['ozon']) || !publication_binding_matches($p,$art,'ozon'))) {
+        throw new DomainException('Свяжите и проверьте источник Ozon перед подключением зеркала Маркета.');
+    }
+    return $mode;
+}
+
+function revision_channel_proven_source(PDO $db,string $art,string $channel,array $config,int $now,bool $opening=true): string {
+    $policy=revision_channel_policy($db,$art);
+    if ($channel==='ozon' && market_sales_paused($config)) {
+        $client=(string)($config['ozon_client']??'');
+        $warehouse=(string)($config['ozon_wh']??'');
+        $checked=$policy['checkedAt']??null;
+        $matches=($policy['ozonClient']??null)===$client && ($policy['mode']??null)==='erp-only';
+        // Previously accepted routes tied the Ozon account to their recorded scope.
+        if (!$opening && !isset($policy['ozonClient']) && in_array($policy['mode']??'', ['erp-only','sku-excluded','ozon-mirror'],true) &&
+            ($policy['campaign']??null)===(string)$config['ym_campaign'] && ($policy['business']??null)===(string)$config['ym_business']) {
+            $saved=$db->prepare("SELECT scope FROM revision_channel_routes WHERE art=? AND channel='ozon'");
+            $saved->execute([$art]);
+            $scope=$saved->fetchColumn();
+            $matches=is_string($scope) && revision_channel_scope_matches($scope,'ozon',$config);
+        }
+        if (!$matches || $client==='' || $warehouse==='' || ($policy['issuer']??'')!=='stock-owner' ||
+            ($policy['offerId']??null)!==$art || ($policy['warehouseOzon']??null)!==$warehouse ||
+            ($policy['otherWritersClear']??null)!==true || trim((string)($policy['reference']??''))==='' ||
+            !is_int($checked) || $checked<=0 || $checked>$now || $opening && $checked<$now-86400) {
+            throw new DomainException('Подтвердите источник остатков Ozon для этого артикула, кабинета и склада и отсутствие других отправителей.');
+        }
+        return 'erp-only';
+    }
+    $mode=revision_channel_import($policy,$art,$config,$now);
+    if ($opening && ($policy['checkedAt']<$now-86400 || $mode!=='erp-only' && $policy['importCompletedAt']<$policy['checkedAt']-2*86400)) {
+        throw new DomainException('Перед подключением подтвердите действующую конфигурацию источника и свежий результат импорта.');
+    }
+    if (!empty($policy['ozonOnly'])) {
+        if ($channel!=='ozon' || !revision_channel_no_market_offer($art,$config)) throw new DomainException('Появилось предложение Маркета. Сверьте его склад и источник.');
+    } elseif (revision_channel_market_warehouse($art,$config)!==$policy['warehouseMarket']) {
+        throw new DomainException('Склад выбранной кампании Маркета изменился или недоступен для сверки.');
+    }
+    return $mode;
+}
+
+function revision_channel_job_identity(PDO $db,string $art,array $input): array {
+    $physical=$input['content']['physicalIdentity']??[];
+    if (!is_array($physical) || (string)($physical['art']??'')!==$art || trim((string)($physical['title']??''))==='') {
+        throw new DomainException('В принятой партии отсутствует проверенная складская идентичность.');
+    }
+    foreach ($input['units'] as $unit) {
+        $p=warehouse_catalog_document($db,'parts',$unit);
+        $facts=stock_listing_facts($db,$p);
+        $pn=$facts['primary']?:($p['pnText']??'');
+        if ((string)($p['art']??'')!==$art || revision_channel_title((string)$pn)!==revision_channel_title((string)$physical['pn']) ||
+            $pn==='' && revision_channel_title((string)($p['tname']??$p['category']??''))!==revision_channel_title($physical['title'])) {
+            throw new DomainException('Артикул или PN складского экземпляра изменился после согласования.');
+        }
+    }
+    return $physical;
+}
+
+function revision_channel_peer_ok(string $channel,array $view,bool $chosen,bool $connected): void {
+    if (($view['state']==='conflict' && empty($view['protected'])) || $view['state']==='unknown') {
+        throw new DomainException('До открытия продаж сверьте карточку '.REVISION_CHANNEL_NAMES[$channel].' и её источник остатков.');
+    }
+    if ($view['state']==='active' && !$connected && (!$chosen || empty($view['ready']) || !empty($view['otherStock']))) {
+        throw new DomainException('У '.REVISION_CHANNEL_NAMES[$channel].' есть отдельная действующая продажа. Подтвердите её маршрут.');
+    }
+}
+
+function revision_channel_peers(PDO $db,array $job,array $input,array $config,array $map,int $now,bool $force=false): void {
+    $art=$job['art']; $current=$job['channel'];
+    $others=$db->prepare('SELECT channel FROM revision_channel_jobs WHERE art=? AND approval=?');
+    $others->execute([$art,$job['approval']]); $selected=$others->fetchAll(PDO::FETCH_COLUMN);
+    $states=revision_channel_statuses($db,$art,[]);
+    foreach (array_diff(array_keys(revision_sales_channels($config)),[$current]) as $other) {
+        $view=$states[$other];
+        if ($force || strtotime((string)$view['checkedAt'])<$now-900) {
+            $view=revision_channel_read($db,$art,revision_channel_job_identity($db,$art,$input),$other,$config,$map,stock_listing_bindings_read());
+        }
+        $chosen=in_array($other,$selected,true);
+        $connected=revision_channel_pool($db,$art,$other)!==null;
+        revision_channel_peer_ok($other,$view,$chosen,$connected);
+        if ($view['state']!=='active') continue;
+        $expected=(string)($input['content']['expectedIds'][$other]??'');
+        if ($expected!=='' && $view['id']!==$expected) throw new DomainException('Изменился ID действующей карточки '.REVISION_CHANNEL_NAMES[$other].'.');
+        if (in_array($other,['ozon','ym'],true)) {
+            revision_channel_proven_source($db,$art,$other,$config,$now,!$connected);
+        }
+        if ($other==='avito' && (!$connected && (string)($map[$art]['avito']??'')!==$view['id'] || empty($config['avito_operational_t0']))) {
+            throw new DomainException('Сначала подтвердите рабочий маршрут заказов Авито.');
+        }
+    }
+}
+
+function revision_channel_route_qty(PDO $db,string $art,string $ch,array $marker,array $c): ?int {
+    if (!revision_channel_exists($db,'revision_channel_routes')) return null;
+    $q=$db->prepare('SELECT listing,scope,approval FROM revision_channel_routes WHERE art=? AND channel=?');
+    $q->execute([$art,$ch]);
+    $route=$q->fetch(PDO::FETCH_ASSOC);
+    if (!$route || ($marker['scope']??null)!==$route['scope'] || !revision_channel_scope_matches($route['scope'],$ch,$c) ||
+        ($marker['id']??null)!==$route['listing'] || ($marker['approval']??null)!==$route['approval']) return null;
+    $qty=count(revision_channel_pool($db,$art,$ch)??[]);
+    if ($qty===0) return 0;
+    if ($ch==='ozon' && market_sales_paused($c)) {
+        try { revision_channel_proven_source($db,$art,$ch,$c,time(),false); }
+        catch (DomainException) { return 0; }
+    } elseif (in_array($ch,['ozon','ym'],true) && !market_sales_paused($c)) {
+        $policy=revision_channel_policy($db,$art);
+        if (!empty($policy['warehouseMarket']) && !empty($marker['warehouseMarket']) && $policy['warehouseMarket']!==$marker['warehouseMarket'] && $ch==='ym') return null;
+        try {
+            if (revision_channel_import($policy,$art,$c,time())!==$marker['mode']) return 0;
+        } catch (DomainException) { return 0; }
+    }
+    return $qty;
+}
+
+/** Covers even a legacy/manual writer which calls the stock adapter outside the ordinary worker. */
+function revision_channel_filter_writes(PDO $db,string $channel,array &$quantities): array {
+    if (!revision_channel_exists($db,'revision_channel_routes')) return [];
+    $q=$db->prepare('SELECT art,listing,scope,approval FROM revision_channel_routes WHERE channel=?');
+    $q->execute([$channel]);
+    $routes=$q->fetchAll(PDO::FETCH_ASSOC);
+    if (!$routes) return [];
+    $map=jload('map',[]); $c=cfg(); $blocked=[];
+    foreach ($routes as $r) {
+        $art=$r['art']; $offer=$channel==='avito'?$r['listing']:$art;
+        if (!array_key_exists($offer,$quantities)) continue;
+        $entry=$map[$art]??[]; $marker=$entry['revision_routes'][$channel]??[]; $qty=$quantities[$offer];
+        try {
+            $identity=$channel==='avito'
+                ? (string)($entry['avito']??'')===$r['listing'] && (string)(publication_bindings_cache()[$art]['avito']??'')===$r['listing']
+                : publication_binding_matches($entry,$art,$channel);
+            if ($qty===0 && $identity && ($marker['id']??'')===$r['listing'] &&
+                ($marker['scope']??null)===$r['scope'] && ($marker['approval']??null)===$r['approval'] &&
+                revision_channel_scope_matches($marker['scope']??'',$channel,$c) && ($channel!=='ym' || $marker['mode']!=='ozon-mirror') &&
+                revision_channel_write_identity($db,$art,$channel,$entry,$map,$c,$qty)) continue;
+            $cap=revision_channel_route_qty($db,$art,$channel,$marker,$c);
+            if ($qty>0 && $identity && $cap!==null && $qty<=$cap && ($channel!=='ym' || $marker['mode']!=='ozon-mirror') &&
+                revision_channel_write_identity($db,$art,$channel,$entry,$map,$c,$qty)) continue;
+        } catch (Throwable) { /* Stale scope or missing evidence must not authorize a write. */ }
+        unset($quantities[$offer]);
+        $blocked[$offer]='Привязка, источник или подтверждённый поштучный остаток не разрешает передачу.';
+    }
+    return $blocked;
+}
+
+function revision_channel_write_identity(PDO $db,string $art,string $ch,array $entry,array $map,array $c,int $qty): bool {
+    $marker=$entry['revision_routes'][$ch]??[];
+    $q=$db->prepare('SELECT * FROM revision_channel_jobs WHERE art=? AND approval=? AND channel=?');
+    $q->execute([$art,$marker['approval']??'',$ch]); $job=$q->fetch(PDO::FETCH_ASSOC);
+    if (!$job) return false;
+    $input=json_decode($job['input'],true,64,JSON_THROW_ON_ERROR);
+    $identity=revision_channel_job_identity($db,$art,$input);
+    $card=revision_channel_read($db,$art,$identity,$ch,$c,$map,stock_listing_bindings_read());
+    if ($card['id']!==$marker['id'] || in_array($card['state'],['missing','unknown','conflict'],true)) return false;
+    if (in_array($ch,['ozon','avito'],true) && empty($card['identityProof'])) return false;
+    if (!$qty) return true;
+    if (empty($card['ready']) || !empty($card['otherStock'])) return false;
+    revision_channel_peers($db,$job,$input,$c,$map,time(),true);
+    if (!empty($input['content']['createChannels']) && in_array($ch,$input['content']['createChannels'],true) &&
+        (!is_numeric($card['price']??null) || (float)$card['price']!==(float)$input['content']['prices'][$ch])) return false;
+    if (in_array($ch,['ym','ozon'],true) && !market_sales_paused($c)) {
+        $p=revision_channel_policy($db,$art);
+        if (!empty($p['ozonOnly'])) return $ch==='ozon' && revision_channel_no_market_offer($art,$c);
+        if (revision_channel_market_warehouse($art,$c)!==($marker['warehouseMarket']??'')) return false;
+    }
+    return true;
+}
+
+function revision_channel_market_readback(PDO $db,string $art,array $config): array {
+    $marker=jload('map',[])[$art]['revision_routes']['ym']??[];
+    $warehouse=(string)($marker['warehouseMarket']??'');
+    try {
+        if ($warehouse==='' || revision_channel_market_warehouse($art,$config)!==$warehouse) return ['status'=>'unreadable'];
+        $reply=http('POST','https://api-partner-market-yandex-ru.invalid/v3/businesses/'.(int)$config['ym_business'].'/offers/stocks',
+            ['Api-Key: '.$config['ym_key']],['partnerWarehouseId'=>(int)$warehouse,'offerIds'=>[$art]],false,6);
+        if ((string)($reply[1]['result']['partnerWarehouseId']??'')!==$warehouse || !empty($reply[1]['result']['paging']['nextPageToken'])) return ['status'=>'unreadable'];
+        $amounts=revision_channel_reply($reply,['result','offers']);
+        if (count($amounts)!==1 || $amounts[0]['offerId']!==$art) return ['status'=>'unreadable'];
+        $s=array_column($amounts[0]['stocks']??[],'count','type');
+        if (!is_int($s['FIT']??null) || !is_int($s['FREEZE']??null) || $s['FIT']<$s['FREEZE']) return ['status'=>'unreadable'];
+        return ['status'=>'qty','qty'=>$s['AVAILABLE']??($s['FIT']-$s['FREEZE']),'reserved'=>$s['FREEZE']];
+    } catch (Throwable) { return ['status'=>'unreadable']; }
+}
+
+function revision_channel_market_send(PDO $db,string $art,int $qty,array $config): string {
+    if (market_sales_paused($config)) return MARKET_SALES_PAUSED_MESSAGE;
+    $marker=jload('map',[])[$art]['revision_routes']['ym']??[];
+    $state=revision_channel_market_readback($db,$art,$config);
+    if ($state['status']!=='qty' || !empty($state['reserved'])) return 'Склад Маркета или его резерв изменился.';
+    if ($state['qty']===$qty) return 'ok';
+    $write=[$art=>$qty];
+    if ($blocked=revision_channel_filter_writes($db,'ym',$write)) return (string)reset($blocked);
+    [$code,$j]=http('POST','https://api-partner-market-yandex-ru.invalid/v4/businesses/'.(int)$config['ym_business'].'/offers/stocks/update',
+        ['Api-Key: '.$config['ym_key']],['offers'=>[['offerId'=>$art,'partnerWarehouseId'=>(int)$marker['warehouseMarket'],'count'=>$qty]]],false,6);
+    return $code===200 && ($j['status']??'')==='OK' && is_array($j['result']??null) && empty($j['result']['rejectedOffers'])?'ok':'Маркет не подтвердил передачу на точный склад.';
+}
+
+function revision_channel_photos(array $content): array {
+    $photos=$content['photos']??[];
+    if (!is_array($photos) || !array_is_list($photos) || !$photos) throw new DomainException('Нет согласованных публичных фото.');
+    foreach ($photos as $url) {
+        if (!is_string($url) || !preg_match('~^https://shop.invalid/part-image/([a-f0-9]{64}\.(?:jpg|png|webp))$~D',$url,$m) ||
+            !is_file(data_root().'/stock-data/revision-exchange/photos/'.$m[1])) throw new DomainException('Одно из выбранных публичных фото недоступно.');
+    }
+    return array_slice($photos,0,10);
+}
+
+function revision_channel_site_create(PDO $db,string $art,array $content): void {
+    $parts=array_filter(warehouse_catalog_article_rows($db,$art),static fn($p)=>empty($p['splitFrom']));
+    if (count($parts)!==1) throw new DomainException('Нет единственной исходной карточки склада для сайта.');
+    $id=(string)array_key_first($parts); $photos=revision_channel_photos($content);
+    $site=json_decode((string)file_get_contents(site_data().'/import/data.json'),true,64,JSON_THROW_ON_ERROR);
+    foreach ($site['parts'] as $r) if ((string)$r['art']===$art) throw new DomainException('Карточка уже появилась в каталоге. Повторите сверку.');
+    $types=array_column($site['types'],0,1);
+    $type=array_search($content['category']??'',$types,true);
+    if ($type===false) $type=isset($types['prochee'])?'prochee':'';
+    if ($type==='') throw new DomainException('Нет подходящей категории сайта.');
+    $price=$content['prices']['site']??0;
+    if (!is_int($price) || $price<=0) throw new DomainException('Не согласована цена сайта.');
+    $setting=['art'=>$art,'visible'=>true,'ever_public'=>true,'price'=>$price,'type_slug'=>$type,
+        'description'=>(string)($content['description']??''),'images'=>[],'publicPhotos'=>$photos,
+        'name'=>$content['title'],'slug'=>translit($content['title'])?:'detal','seo'=>$content['seo']??[],
+        'models'=>warehouse_catalog_strings($content['models']??[]),'pns'=>warehouse_catalog_strings([$content['pn']??''])];
+    warehouse_catalog_schema($db);
+    $db->prepare('INSERT INTO warehouse_catalog(part_id,art,settings) VALUES(?,?,?)')
+        ->execute([$id,$art,json_encode($setting,JSON_THROW_ON_ERROR)]);
+    warehouse_catalog_mark($db);
+}
+
+function revision_channel_feed_create(string $art,array $content): void {
+    $file=data_dir().'/avito_src.xml';
+    $source=file_get_contents($file);
+    if (!is_string($source)) throw new DomainException('Отсутствует полный исходный XML Авито.');
+    [$dom,$ads]=publication_avito_index($source);
+    if (isset($ads[$art])) return;
+    $price=$content['prices']['avito']??0;
+    if (!is_int($price) || $price<=0 || trim((string)($content['description']??''))==='') throw new DomainException('Не согласованы цена или описание Авито.');
+    $photos=array_map(static fn($u)=>parse_url($u,PHP_URL_PATH),revision_channel_photos($content));
+    $ad=avito_ad($art,avito_title($content['title']),$content['description'],$price,$content['category']??'',
+        $content['tname']??$content['title'],$photos,($content['condition']??'')==='Новое'?'Новое':'Б/у');
+    $sub=new DOMDocument();
+    if (!$sub->loadXML($ad,LIBXML_NONET)) throw new DomainException('Строка Авито не прошла проверку XML.');
+    // Keep the bytes of all previous offers untouched.
+    $next=preg_replace_callback('~</Ads>\s*$~',static fn()=>$ad."\n</Ads>\n",$source,1,$replaced);
+    if ($replaced!==1 || !is_string($next)) throw new DomainException('Не распознано окончание исходного XML Авито.');
+    [, $result]=publication_avito_index($next);
+    if (count($result)!==count($ads)+1 || !isset($result[$art])) throw new DomainException('Расходится состав XML после добавления.');
+    $tmp=tempnam(dirname($file),'revision-feed-');
+    try {
+        if ($tmp===false || file_put_contents($tmp,$next)!==strlen($next) || file_get_contents($file)!==$source || !rename($tmp,$file)) {
+            throw new RuntimeException('Не удалось атомарно сохранить согласованную строку XML.');
+        }
+    } finally { if ($tmp!==false && is_file($tmp)) unlink($tmp); }
+}
+
+function revision_channel_bind(string $art,string $channel,string $listing,array $map,array $proof): void {
+    if (!ctype_digit($listing) || $listing==='0') throw new DomainException('Площадка пока не вернула постоянный ID.');
+    $field=['ozon'=>'ozon_pid','ym'=>'ym_sku','avito'=>'avito'][$channel];
+    foreach ($map as $owner=>$p) {
+        $existing=(string)($p['sale_ids'][$channel]??($channel==='avito'?($p['avito']??''):''));
+        if ((string)$owner!==$art && $existing===$listing || (string)$owner===$art && $existing!=='' && $existing!==$listing) {
+            throw new DomainException('ID площадки уже используется другой привязкой.');
+        }
+    }
+    if ($channel==='ym') [$confirmed,$bindings]=stock_save_listing_binding($art,$field,$listing);
+    else {
+        if (($proof['id']??'')!==$listing) throw new DomainException('Карточка изменилась.');
+        [$confirmed,$bindings]=stock_listing_bindings_update(static function(array &$links)use($map,$art,$channel,$proof) {
+            return revision_article_save($links,$map,$art,$channel,$proof);
+        });
+    }
+    if ($confirmed!==$listing) throw new DomainException('Общий справочник отклонил конфликтующую привязку.');
+    publication_bindings_cache($bindings);
+}
+
+function revision_channel_register(PDO $db,array $job,array $input,array $card,array $config,string $mode,bool $create): array {
+    $art=$job['art']; $channel=$job['channel']; $listing=$card['id'];
+    if ($channel==='site') $listing=$art;
+    $scope=revision_channel_scope($channel,$config);
+    $read=$db->prepare('SELECT * FROM revision_channel_routes WHERE art=? ORDER BY channel');
+    $read->execute([$art]);
+    $ids=array_fill_keys($input['units'],true); $already=null;
+    foreach ($read as $r) {
+        if ($r['channel']==='ym' && market_sales_paused($config)) continue;
+        foreach (json_decode($r['units'],true,16,JSON_THROW_ON_ERROR) as $uid) $ids[$uid]=true;
+        if ($r['channel']===$channel) $already=$r;
+    }
+    if ($already && ($already['listing']!=='' && $already['listing']!==$listing || !revision_channel_scope_matches($already['scope'],$channel,$config))) {
+        throw new DomainException('Кабинет, склад или ID отличается от действующего маршрута.');
+    }
+    $units=array_keys($ids); sort($units,SORT_STRING);
+    $encoded=json_encode($units,JSON_THROW_ON_ERROR);
+    if ($create && $channel==='site') revision_channel_site_create($db,$art,$input['content']);
+    $write=$db->prepare('INSERT INTO revision_channel_routes VALUES(?,?,?,?,?,?)
+        ON CONFLICT(art,channel) DO UPDATE SET listing=excluded.listing, units=excluded.units,approval=excluded.approval,scope=excluded.scope');
+    $write->execute([$art,$channel,$job['approval'],$listing,$scope,$encoded]);
+    $activeFilter=market_sales_paused($config) ? " AND channel<>'ym'" : '';
+    $db->prepare("UPDATE revision_channel_routes SET units=? WHERE art=? AND units<>? $activeFilter")->execute([$encoded,$art,$encoded]);
+    stock_enroll_article($db,$art);
+    if (!$already || $already['units']!==$encoded || $already['listing']!==$listing) {
+        $db->prepare('UPDATE stock_sync SET revision=lower(hex(randomblob(16))) WHERE art=?')->execute([$art]);
+        if (revision_channel_exists($db,'warehouse_catalog_revision')) warehouse_catalog_mark($db);
+    }
+    return ['approval'=>$job['approval'],'id'=>$listing,'scope'=>$scope,'mode'=>$mode];
+}
+
+/** Confirm the order by its own API ID outside the write lock. Do not reopen or extend
+ * the XML route. Its original approval, unit, scope and opening time must all survive. */
+function revision_channel_first_avito(PDO $db,array $job,array $input,array $card,array $config,array $map,string $ref): array {
+    $art=$job['art']; $listing=$card['id'];
+    $state=jload('state',[]);
+    $since=$config['avito_operational_t0'];
+    $marker=$map[$art]['revision_routes']['avito'];
+    $failure='Первый заказ Авито требует ручной сверки. Привязка и резерв не изменены.';
+    if ($since<=0 || ($state['avito_orders']??null)!=='ok' || in_array($art,$config['avito_order_articles']??[],true) ||
+        ($map[$art]['feed_id']??null)!==$art || !empty($map[$art]['avito']) || !empty($map[$art]['sale_ids']['avito']) ||
+        ($marker['mode']??null)!=='erp-only' || !revision_channel_scope_matches($marker['scope']??'','avito',$config) ||
+        count($input['units'])!==1 || !in_array($card['state'],['active','unavailable'],true)) throw new DomainException($failure);
+    [$order]=avito_delivery_orders(0,[$listing=>$art],true,[$ref]);
+    $order['avitoOperationalSince']=$since;
+    $order['avitoOperationalArticles']=[$art=>$listing];
+    if (sync_order_state('avito',$order)!=='reserved' ||
+        order_inbox_before_baseline($order,(int)($state['order_inbox_baseline']['avito']??$since))) throw new DomainException($failure);
+    $map[$art]['avito']=$map[$art]['sale_ids']['avito']=$map[$art]['revision_routes']['avito']['id']=$listing;
+    return stock_transaction($db,static function()use($db,$job,$input,$card,$art,$listing,$state,$marker,$map,$ref,$order,$failure) {
+        $now=time();
+        sale_admission_check_inbox($db,$art,$map);
+        $before=order_inbox_rows($db,'avito',$ref);
+        $row=$before['avito-listing:'.$listing]??null;
+        if (!$row || $state['last_poll']['avito_operational']<$row['first_seen'] ||
+            revision_channel_job_identity($db,$art,$input)!==$input['content']['physicalIdentity']) throw new DomainException($failure);
+        $update=$db->prepare("UPDATE revision_channel_routes SET listing=?
+            WHERE art=? AND channel='avito' AND listing='' AND approval=? AND scope=? AND units=?");
+        $update->execute([$listing,$art,$job['approval'],$marker['scope'],json_encode($input['units'],JSON_THROW_ON_ERROR)]);
+        if ($update->rowCount()!==1) throw new DomainException($failure);
+        $move=order_inbox_late_avito($db,$before,$order,'reserved',warehouse_catalog_sync_revisions($db),$map,[],$now,$job);
+        if (!$move) throw new DomainException($failure);
+        $review=sale_admission_review_inbox($db,['changed'=>[$move[1]['item_key']=>$move[1]],'existingOnly'=>[]],'avito',$order);
+        if ($review['existingOnly']) throw new DomainException($failure);
+        $prefix=sync_warehouse_order_prefix('avito',$ref);
+        $exists=$db->prepare("SELECT 1 FROM docs WHERE collection='stockOrders' AND id>=? AND id<? LIMIT 1");
+        $exists->execute([$prefix,substr($prefix,0,-1).'.']);
+        if ($exists->fetchColumn()) throw new DomainException($failure);
+        order_inbox_move_avito($db,$ref,$move);
+        $id=$move[1]['order_id'];
+        $line=sync_warehouse_line($db,$id,['platform'=>'avito','order'=>$order['displayId'],'ref'=>$ref,'created'=>$order['created'],
+            'art'=>$art,'qty'=>1,'state'=>'','partIds'=>[],'error'=>''],'reserved',1);
+        if ($line['state']!=='reserved' || $line['error']!=='' || $line['partIds']!==$input['units']) throw new DomainException($failure);
+        stock_save_document($db,'stockOrders',$id,$line);
+        revision_channel_bind($art,'avito',$listing,$map,$card['identityProof']??[]);
+        // SQLite is authoritative. Persist enough to resume the two idempotent file writes after a crash.
+        $result=['state'=>'waiting','label'=>'Первый заказ Авито зарезервирован. Ожидается сверка нулевого остатка.',
+            'url'=>$card['url'],'checkedAt'=>$card['checkedAt'],'lateAvito'=>['listing'=>$listing,'ref'=>$ref]];
+        $db->prepare("UPDATE revision_channel_jobs SET result=? WHERE approval=? AND art=? AND channel='avito'")
+            ->execute([json_encode($result,JSON_THROW_ON_ERROR),$job['approval'],$art]);
+        return $result;
+    });
+}
+
+function revision_channel_finish_avito(PDO $db,array $job,array $pending,array $config,array &$map): void {
+    $art=$job['art']; $listing=$pending['listing']; $ref=$pending['ref'];
+    $marker=$map[$art]['revision_routes']['avito']??[];
+    $id=sync_warehouse_order_prefix('avito',$ref).hash('sha256',$art);
+    $line=warehouse_catalog_document($db,'stockOrders',$id);
+    $route=$db->prepare("SELECT 1 FROM revision_channel_routes WHERE art=? AND channel='avito' AND approval=? AND listing=? AND scope=?");
+    $route->execute([$art,$job['approval'],$listing,$marker['scope']??'']);
+    if (!$route->fetchColumn() || $art==='99041' || $job['channel']!=='avito' || empty($line['partIds']) ||
+        ($marker['approval']??null)!==$job['approval'] || !revision_channel_scope_matches($marker['scope']??'','avito',$config) ||
+        !in_array($marker['id']??null,['',$listing],true) || (stock_listing_bindings_read()[$art]['avito']??null)!==$listing ||
+        ($map[$art]['avito']??$listing)!==$listing || ($map[$art]['sale_ids']['avito']??$listing)!==$listing) {
+        throw new DomainException('Сверьте сохранённый маршрут первого заказа Авито.');
+    }
+    $next=$map;
+    $next[$art]['avito']=$next[$art]['sale_ids']['avito']=$next[$art]['revision_routes']['avito']['id']=$listing;
+    if ($next!==$map) jsave('map',$next);
+    $map=$next;
+    ev_add(['t'=>'stock_order','state'=>'reserved','art'=>$art,'pl'=>'avito','ref'=>$ref,'n'=>1,'error'=>'','sync_id'=>'late-'.$id]);
+}
+
+function revision_channel_apply(PDO $db,array $job,array $input,array $card,array $config,array &$map,int $now): array {
+    $art=$job['art']; $channel=$job['channel']; $content=$input['content'];
+    $result=static fn($state,$label)=>['state'=>$state,'label'=>$label,'url'=>$card['url'],'checkedAt'=>$card['checkedAt']];
+    if ($channel==='ym' && market_sales_paused($config)) return $result('blocked', MARKET_SALES_PAUSED_MESSAGE);
+    $expected=(string)($content['expectedIds'][$channel]??'');
+    if ($expected!=='' && $card['id']!==$expected) return $result('blocked','После согласования изменился ID карточки.');
+    if (in_array($card['state'],['archived','conflict','unknown'],true)) return $result('blocked',$card['reason']?:$card['label']);
+    $previous=json_decode($job['result']??'{}',true,32,JSON_THROW_ON_ERROR);
+    if (!empty($previous['readOnly'])) return revision_channel_verify($db,$job,$input,$card,$config,$map)+['readOnly'=>true];
+    $missing=$card['state']==='missing';
+    $mayCreate=in_array($channel,$content['createChannels']??[],true);
+    if ($missing && !$mayCreate) return $result('blocked','При согласовании уже была карточка. Проверьте прежнюю привязку.');
+    if ($mayCreate && !revision_channel_identity($content['physicalIdentity']??[],(string)$content['title'])) {
+        return $result('blocked','Название для новой карточки не подтверждается маркировкой и исходным товаром.');
+    }
+    if ($missing && in_array($channel,['ozon','ym'],true)) return $result('awaiting_upload','Ожидает появления карточки после ручной загрузки.');
+    if (!$missing && empty($card['ready'])) return $result('waiting','Ожидается подтверждение готовности карточки или результата обработки.');
+    if ($mayCreate && !$missing && (!is_numeric($card['price']??null) ||
+        !isset($content['prices'][$channel]) || (float)$card['price']!==(float)$content['prices'][$channel])) {
+        return $result('blocked','Цена новой карточки не совпала с согласованной или недоступна для сверки.');
+    }
+    $existing=$map[$art]['revision_routes'][$channel]??null;
+    if (!$missing && $existing && $existing['approval']===$job['approval'] && $existing['id']===$card['id'] &&
+        revision_channel_scope_matches($existing['scope'],$channel,$config)) {
+        return revision_channel_verify($db,$job,$input,$card,$config,$map);
+    }
+    $firstRef=null;
+    if ($channel==='avito' && $art!=='99041' && $mayCreate && !$missing && $card['id']!=='' &&
+        ($existing['id']??null)==='' && ($existing['approval']??null)===$job['approval'] && revision_channel_exists($db,'order_inbox')) {
+        require_once __DIR__.'/order-inbox.php';
+        $firstRef=order_inbox_pending_avito($db,$card['id'],$now);
+    }
+    $mode=revision_channel_guard($db,$job,$input,$card,$config,$map,$now,$firstRef);
+    if ($firstRef!==null) return revision_channel_first_avito($db,$job,$input,$card,$config,$map,$firstRef);
+    if ($missing && $channel==='avito') {
+        $clear=revision_channel_avito_search($db,$art)??[];
+        [$ac,$av]=avito('GET','/core/v1/accounts/self',null,6);
+        if ($ac!==200 || empty($av['id']) || ($clear['account']??'')!==(string)$av['id'] ||
+            ($clear['client']??'')!==(string)$config['avito_id'] || ($clear['checkedAt']??0)<$now-86400 ||
+            ($clear['checkedAt']??0)>$now || ($clear['noMatch']??false)!==true || empty($clear['reference'])) {
+            return $result('blocked','Нужна сверка ручных и архивных объявлений Авито по фото и PN перед первой строкой XML.');
+        }
+    }
+    if (!$missing && $channel!=='site') revision_channel_bind($art,$channel,$card['id'],$map,$card['identityProof']??[]);
+    $enrollment=stock_transaction($db,static function()use($db,$job,$input,$card,$config,$mode,$missing,$art) {
+        if (count(revision_channel_free($db,$art,$input['units']))!==count($input['units'])) throw new DomainException('Заказ или адрес изменился перед подключением.');
+        return revision_channel_register($db,$job,$input,$card,$config,$mode,$missing);
+    });
+    $before=$map[$art]??null;
+    $map[$art]??=['name'=>$content['title'],'qty'=>0];
+    $m=&$map[$art];
+    $enrollment['openedAt']=$m['revision_routes'][$channel]['openedAt']??$now;
+    if (!market_sales_paused($config) && in_array($channel,['ozon','ym'],true)) $enrollment['warehouseMarket']=revision_channel_policy($db,$art)['warehouseMarket']??'';
+    $m['revision_routes'][$channel]=$enrollment;
+    if (in_array($channel,['ozon','ym'],true)) {
+        $m['sale'][$channel]='ready'; $m['sale_ids'][$channel]=$card['id']; $m['sale_bound'][$channel]=true;
+        $m[$channel]=true;
+        $scope=market_sales_paused($config)?null:publication_market_scope($config);
+        if ($scope!==null) $m['sale_market_scope']=publication_market_scope_id($scope);
+    } elseif ($channel==='avito') {
+        $m['feed_id']=(string)($m['feed_id']??$art);
+        if ($card['id']!=='') { $m['avito']=$card['id']; $m['sale_ids']['avito']=$card['id']; }
+    }
+    if ($before!==$m) jsave('map',$map);
+    if ($missing && $channel==='avito') revision_channel_feed_create($art,$content);
+    if (!$missing && $before===$m) return revision_channel_verify($db,$job,$input,$card,$config,$map);
+    return $result('waiting',$mode==='ozon-mirror'?'Ожидается подтверждение количества после переноса с Ozon.':'Ожидается сверка карточки и доступного количества после штатного цикла.');
+}
+
+function revision_channel_verify(PDO $db,array $job,array $input,array $card,array $config,array $map): array {
+    $art=$job['art']; $ch=$job['channel']; $marker=$map[$art]['revision_routes'][$ch]??[];
+    $fail=static fn($msg)=>['state'=>'waiting','label'=>$msg,'id'=>$card['id'],'url'=>$card['url'],'checkedAt'=>$card['checkedAt']];
+    if (!$marker || $marker['id']!==$card['id'] || !revision_channel_scope_matches($marker['scope'],$ch,$config)) return $fail('Изменились привязка, кабинет или склад.');
+    if (in_array($ch,$input['content']['createChannels']??[],true) &&
+        (!is_numeric($card['price']??null) || (float)$card['price']!==(float)$input['content']['prices'][$ch])) return $fail('Не подтверждена согласованная цена новой карточки.');
+    if (!empty($card['sellerOnly'])) return $fail('В наличии только ссылка кабинета продавца. Ожидается покупательская ссылка или ID модели.');
+    $free=revision_channel_pool($db,$art,$ch)??[]; $qty=count($free); $ids=array_map('strval',array_keys($free)); sort($ids,SORT_STRING);
+    $state=jload('state',[]);
+    if (isset($state['pending_stocks'][$art][$ch]) || isset($state['stock_dispatch'][$art][$ch])) return $fail('Штатный обмен ещё сверяет запись остатка.');
+    if ($ch==='ym' && $marker['mode']==='ozon-mirror' && (revision_channel_policy($db,$art)['importCompletedAt']??0)<=$marker['openedAt']) {
+        return $fail('Для подтверждения нужен завершённый импорт после подключения исходной карточки Ozon.');
+    }
+    if (($card['state']??'')!=='active' || empty($card['ready']) || empty($card['url']) || $qty===0 || $card['qty']!==$qty ||
+        revision_channel_route_qty($db,$art,$ch,$marker,$config)!==$qty) return $fail('Проверяются доступность покупателю и точное поштучное количество.');
+    if (in_array($ch,['ym','ozon'],true) && !publication_binding_matches($map[$art],$art,$ch)) return $fail('Не подтверждена сохранённая привязка.');
+    if ($ch==='avito' && (string)(publication_bindings_cache()[$art]['avito']??'')!==$card['id']) return $fail('Авито ещё не подтвердило постоянный ID.');
+    $rev=warehouse_catalog_sync_revisions($db)[$art]??null;
+    if (!$rev) return $fail('Проверьте подключение к складской ревизии.');
+    return ['state'=>'verified','label'=>'Карточка доступна покупателю, привязка и количество подтверждены.',
+        'url'=>$card['url'],'id'=>$card['id'],'qty'=>$qty,'stockRevision'=>$rev,'freeUnits'=>$ids,'checkedAt'=>$card['checkedAt']];
+}
+
+function revision_channel_stopped(PDO $db,array $job,array $card,array $config,array $map): ?array {
+    $art=$job['art']; $ch=$job['channel'];
+    $marker=$map[$art]['revision_routes'][$ch]??null;
+    if (!$marker || !in_array($ch,['ozon','ym'],true)) return null;
+    if ($ch==='ozon' && market_sales_paused($config)) {
+        try { revision_channel_proven_source($db,$art,$ch,$config,time(),false); return null; }
+        catch (DomainException) { /* Reconcile protective zero against the recorded Ozon route below. */ }
+    } else {
+        $p=revision_channel_policy($db,$art);
+        if (($p['mode']??'')===$marker['mode'] && ($p['warehouseMarket']??'')===($marker['warehouseMarket']??'')) return null;
+    }
+    $result=['state'=>'blocked','label'=>'Источник изменился. Ожидается подтверждение защитного нуля.',
+        'url'=>$card['url'],'id'=>$card['id'],'checkedAt'=>$card['checkedAt']];
+    if (!revision_channel_scope_matches($marker['scope'],$ch,$config) || $marker['id']!==$card['id'] ||
+        in_array($card['state'],['conflict','unknown','missing'],true)) {
+        $result['label']='Изменились кабинет, карточка или её идентичность. Прежнюю площадку необходимо сверить отдельно.';
+        return $result;
+    }
+    if (($card['qty']??null)===0 && empty($card['otherStock'])) {
+        $db->prepare('INSERT INTO revision_channel_stops VALUES(?,?,?,?,?) ON CONFLICT(art,channel) DO UPDATE SET
+            listing=excluded.listing,scope=excluded.scope,cleared=excluded.cleared')
+            ->execute([$art,$ch,$card['id'],$marker['scope'],time()]);
+        $result['label']='Подтверждён нулевой остаток прежней карточки. Источник требует нового согласования.';
+    }
+    return $result;
+}
+
+/** Called under the same run.lock as order polling. Select due channels individually so a slow API cannot starve the rest. */
+function revision_channel_work(PDO $db,array $c,array &$map,float $deadline): void {
+    if (!revision_channel_exists($db,'revision_channel_jobs') || empty($c['enabled']) || !empty($c['dry'])) return;
+    $activeFilter=market_sales_paused($c) ? " AND channel<>'ym'" : '';
+    $q=$db->prepare("SELECT * FROM revision_channel_jobs WHERE next_at>=0 AND next_at<=? $activeFilter ORDER BY next_at,
+        CASE channel WHEN 'site' THEN 0 ELSE 1 END,rowid LIMIT 8");
+    $q->execute([time()]);
+    $jobs=$q->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($jobs as $job) {
+        if (microtime(true)>=$deadline) return;
+        $now=time(); $input=json_decode($job['input'],true,64,JSON_THROW_ON_ERROR);
+        $card=['url'=>'','checkedAt'=>gmdate('c')];
+        $previous=json_decode($job['result'],true,32,JSON_THROW_ON_ERROR);
+        try {
+            $ch=$job['channel'];
+            if (isset($previous['lateAvito'])) {
+                $result=$previous;
+            } else {
+                $card=revision_channel_refresh($db,$job['art'],revision_channel_job_identity($db,$job['art'],$input),$ch)[$ch];
+                $result=revision_channel_stopped($db,$job,$card,$c,$map)??revision_channel_apply($db,$job,$input,$card,$c,$map,$now);
+            }
+        } catch (DomainException $e) {
+            $result=['state'=>'blocked','label'=>$e->getMessage(),'url'=>$card['url'],'checkedAt'=>$card['checkedAt']];
+        } catch (Throwable $e) {
+            $result=['state'=>'waiting','label'=>'Проверка канала ожидает повторного чтения.','url'=>$card['url'],'checkedAt'=>$card['checkedAt']];
+        }
+        if (isset($result['lateAvito'])) {
+            try {
+                revision_channel_finish_avito($db,$job,$result['lateAvito'],$c,$map);
+                unset($result['lateAvito']);
+                $result['state']='waiting';
+                $result['label']='Первый заказ Авито зарезервирован. Ожидается сверка нулевого остатка.';
+            } catch (Throwable) {
+                $result['state']='blocked';
+                $result['label']='Резерв сохранён. Не завершена запись привязки или события Авито.';
+            }
+        }
+        if (!empty($previous['readOnly'])) $result['readOnly']=true;
+        $db->prepare('UPDATE revision_channel_jobs SET result=?,next_at=? WHERE approval=? AND art=? AND channel=?')
+            ->execute([json_encode($result,JSON_THROW_ON_ERROR),$result['state']==='verified'?-1:$now+180,$job['approval'],$job['art'],$job['channel']]);
+    }
+}

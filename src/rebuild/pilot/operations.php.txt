@@ -1,0 +1,176 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild\Pilot;
+
+use DomainException;
+use PDO;
+use function Rebuild\{field,sql,one,movement,scanId,warehouseBox,intakeUnit,runCommand};
+
+require_once dirname(__DIR__).'/src/database.php';
+require_once dirname(__DIR__).'/src/commands.php';
+require_once dirname(__DIR__).'/src/warehouse.php';
+require_once dirname(__DIR__).'/src/sales.php';
+require_once dirname(__DIR__).'/src/orders.php';
+require_once __DIR__.'/catalog.php';
+require_once __DIR__.'/trade.php';
+require_once __DIR__.'/article.php';
+
+function unitRow(PDO $db, string $id): ?array
+{
+    return one($db,'SELECT * FROM pilot_stock WHERE id=?',[$id]);
+}
+
+function origin(PDO $db, string $id): array
+{
+    $record = one($db,"SELECT *, (SELECT count(*) FROM pilot_units WHERE record_id=r.id) AS found
+        FROM pilot_records r WHERE id=? AND status IN ('listed','stock')",[$id]);
+    if (!$record) throw new DomainException('Эта запись не подходит для подтверждения. Сверьте статус и QR.');
+    return $record;
+}
+
+function condition(array $c): array
+{
+    $condition = field($c,'condition',120);
+    $defect = field($c,'defect',300,false);
+    if (!in_array($condition,['Исправен','С дефектом','Нужна проверка'],true) ||
+        ($condition==='С дефектом')!==($defect!=='')) {
+        throw new DomainException('Для неисправной детали выберите «С дефектом» и опишите дефект.');
+    }
+    return [$condition,$defect];
+}
+
+function countRecord(PDO $db, array $c): array
+{
+    if (($c['counted'] ?? null)!==true) throw new DomainException('Подтвердите результат пересчёта.');
+    $record = origin($db,field($c,'record_id'));
+    $id = $record['id'];
+    $found = $record['found'];
+    if ($found!==($c['found'] ?? null) || ($record['qty']===1 && $found>0) ||
+        one($db,'SELECT 1 FROM pilot_counts WHERE record_id=?',[$id])) {
+        throw new DomainException('Итог по этой записи изменился. Обновите карточку.');
+    }
+    field($c,'note',300);
+    sql($db,'INSERT INTO pilot_counts VALUES(?,?,?)',[$id,time(),$found]);
+    return ['art'=>$record['art'],'unit_id'=>$id,'changes'=>['Найдено по записи'=>[null,$found]]];
+}
+
+function confirmUnit(PDO $db, array $c): array
+{
+    $first = $c['action']==='confirm';
+    $sourceId = field($c,'record_id',128,$first);
+    $record = $sourceId!=='' ? origin($db,$sourceId) : null;
+    $art = $record['art'] ?? field($c,'art');
+    if (isset($c['art']) && $c['art']!==$art) throw new DomainException('Артикул и QR не совпадают.');
+    if ($first && $record['found']) {
+        if (!unitRow($db,$sourceId)) throw new DomainException('Проверьте связь с исходной записью.');
+        return ['unit_id'=>$sourceId,'art'=>$art,'unchanged'=>true];
+    }
+    if (($c['present'] ?? null)!==true) throw new DomainException('Подтвердите наличие конкретной детали.');
+    $box = warehouseBox($db,$c);
+    [$condition,$defect] = condition($c);
+    if (!$first) {
+        field($c,'note',300);
+        if ($record && (!$record['found'] || $record['qty']===1 || $record['found']!==($c['found'] ?? null) ||
+            ($record['qty']!==null && $record['found']>=$record['qty']))) {
+            throw new DomainException('Состав записи изменился. Сначала сверьте найденные экземпляры.');
+        }
+    }
+    if ($record) {
+        $raw = json_decode($record['source'],true,flags:JSON_THROW_ON_ERROR);
+        if ($first && !empty($raw['defect']) && $raw['defect']!==$defect) field($c,'note',300);
+        // Any subsequent find supersedes the earlier count. Its result remains in the audit trail.
+        sql($db,'DELETE FROM pilot_counts WHERE record_id=?',[$sourceId]);
+    }
+    $id = $first ? $sourceId : 'unit-'.bin2hex(random_bytes(12));
+    if (!$first && one($db,'SELECT 1 FROM pilot_records WHERE id=?',[$id])) throw new DomainException('ID уже занят.');
+    $result = intakeUnit($db,[
+        'action'=>$first?'confirm':'add_unit','art'=>$art,'box_id'=>$box,'defect'=>$defect,
+        'source'=>$first?'Сверка с учётом':($record?'Поштучный учёт':'Найден новый экземпляр'),
+    ],$id);
+    sql($db,'INSERT INTO pilot_units(unit_id,record_id,confirmed_at,hold,condition) VALUES(?,?,?,?,?)',
+        [$id,$record['id'] ?? null,time(),$record['hold'] ?? 0,$condition]);
+    return $result+['created'=>!$first];
+}
+
+function changeUnit(PDO $db, array $c, ?array $before): array
+{
+    if (!$before || $before['status']!=='free' || $before['order_id']!==null ||
+        ($c['version'] ?? null)!==$before['version']) {
+        throw new DomainException('Выберите подтверждённый свободный экземпляр и проверьте его состояние.');
+    }
+    $id = $before['id'];
+    $action = $c['action'];
+    $reason = field($c,'note',300);
+    if ($action==='restriction') {
+        $hold = $c['hold'] ?? null;
+        if (!is_bool($hold) || (int)$hold===$before['hold']) throw new DomainException('Проверьте ограничение продажи.');
+        sql($db,'UPDATE pilot_units SET hold=? WHERE unit_id=?',[(int)$hold,$id]);
+        sql($db,'UPDATE units SET version=version+1 WHERE id=?',[$id]);
+        movement($db,$id,$action,$reason);
+        return ['unit_id'=>$id,'art'=>$before['art']];
+    }
+    if ($action==='condition') {
+        [$value,$defect] = condition($c);
+        if ($value===$before['condition'] && $defect===$before['defect']) {
+            throw new DomainException('Состояние и дефект не изменились.');
+        }
+        sql($db,'UPDATE pilot_units SET condition=? WHERE unit_id=?',[$value,$id]);
+        if ($defect===$before['defect']) {
+            sql($db,'UPDATE units SET version=version+1 WHERE id=?',[$id]);
+            movement($db,$id,'condition',$value);
+            return ['unit_id'=>$id,'art'=>$before['art']];
+        }
+    }
+    if ($action==='move' && warehouseBox($db,$c)===$before['box_id']) {
+        throw new DomainException('Укажите другую коробку.');
+    }
+    $result = \Rebuild\warehouse($db,$c);
+    if ($action==='move') $result['box_id'] = warehouseBox($db,$c);
+    return $result;
+}
+
+function changes(PDO $db, ?array $before, array $after): array
+{
+    $out = [];
+    foreach (['status'=>'Статус','hold'=>'Удержание','condition'=>'Состояние','defect'=>'Дефект','box_id'=>'Место'] as $key=>$name) {
+        $pair = [$before[$key] ?? null,$after[$key]];
+        if ($pair[0]===$pair[1]) continue;
+        if ($key==='box_id') {
+            $pair = array_map(fn($id)=>$id ? one($db,'SELECT title FROM boxes WHERE id=?',[$id])['title'] : null,$pair);
+        }
+        if ($key==='hold') $pair = array_map(fn($v)=>$v===null ? null : ($v ? 'Да' : 'Нет'),$pair);
+        $out[$name] = $pair;
+    }
+    return $out;
+}
+
+function execute(PDO $db, array $c, string $action): array
+{
+    $before = isset($c['unit_id']) ? unitRow($db,scanId($c,'unit_id')) : null;
+    $reason = field($c,'note',300,false);
+    $out = match ($action) {
+        'confirm','add_unit'=>confirmUnit($db,$c),
+        'finish_count'=>countRecord($db,$c),
+        'condition','restriction','move','repair','writeoff'=>changeUnit($db,$c,$before),
+        'create_box'=>\Rebuild\warehouse($db,$c),
+        'edit_article'=>editArticle($db,$c),
+        'reserve','cancel','sell','request_return','receive'=>trade($db,$c),
+        default=>throw new DomainException('Команда недоступна в рабочем пилоте.'),
+    };
+    if (!empty($out['unchanged'])) return $out;
+    $id = $out['unit_id'] ?? null;
+    $after = $id ? unitRow($db,$id) : null;
+    $diff = $out['changes'] ?? ($after ? changes($db,$before,$after) : []);
+    if ($action==='create_box') $diff = ['Коробка'=>[null,field($c,'title',120)]];
+    if ($action==='sell') $diff['Продажа, коп.'] = [null,$out['total_kopecks'] ?? $c['price_kopecks']];
+    sql($db,'INSERT INTO pilot_log(command_id,art,unit_id,action,at,reason,changes) VALUES(?,?,?,?,?,?,?)',
+        [$c['key'],$out['art'] ?? null,$id,$action,time(),$reason,json_encode($diff,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE)]);
+    unset($out['changes']);
+    return $out;
+}
+
+function dispatch(PDO $db, array $command, array $guard): array
+{
+    return runCommand($db,$command,$guard,__NAMESPACE__.'\\execute');
+}

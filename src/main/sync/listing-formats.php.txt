@@ -1,0 +1,307 @@
+<?php
+// Форматы предпросмотра и выгрузки площадок. Сборка данных без I/O.
+declare(strict_types=1);
+
+function publication_fingerprint(array $request): string {
+    unset($request['approval']);
+    return hash('sha256', json_encode($request, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+}
+
+function publication_confirmed(array $request): bool {
+    return is_string($request['approval'] ?? null) &&
+        hash_equals(publication_fingerprint($request), $request['approval']);
+}
+
+function avito_xml_value(string $s): string { return htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8'); }
+
+/** Категория Avito по типу детали (как в текущем файле автозагрузки). */
+function avito_cat(string $cat, string $name): string {
+    $s = $cat . ' | ' . $name;
+    $base = '<Category>Товары для компьютера</Category>';
+    if (preg_match('~(^|\| )(Кулер|Радиатор|Система охлаждения)~u', $s))
+        return $base . '<GoodsType>Комплектующие</GoodsType><ProductsType>Системы охлаждения</ProductsType><ProductSubType>Охлаждение для ноутбуков</ProductSubType>';
+    if (preg_match('~(^|\| )(Динамик|Сабвуфер)~u', $s)) return $base . '<GoodsType>Акустика</GoodsType>';
+    if (preg_match('~(^|\| )(Веб-камера|Камера)~u', $s)) return $base . '<GoodsType>Веб-камеры</GoodsType>';
+    if (preg_match('~(^|\| )(Клавиатура|Переходник клавиатуры)~u', $s))
+        return $base . '<GoodsType>Клавиатуры и мыши</GoodsType><GoodsSubType>Клавиатуры для ноутбуков</GoodsSubType>';
+    // В ветке «Товары для компьютера» отдельного типа «Аккумуляторы» нет.
+
+    if (preg_match('~(^|\| )(Аккумулятор|АКБ)~u', $s))
+        return $base . '<GoodsType>Комплектующие</GoodsType><ProductsType>Контроллеры</ProductsType>';
+    if (preg_match('~(^|\| )(Поддон|Топкейс|Крышка|Рамка|Петли|Накладка|Заглушка|Салазки|Кронштейн|Нижняя крышка|Тачпад|Кнопки тачпада|Усилитель|Прижимная|Защита|Решётка)~u', $s))
+        return $base . '<GoodsType>Комплектующие</GoodsType><ProductsType>Корпуса</ProductsType><GoodsSubType>Корпуса для ноутбуков</GoodsSubType>';
+    return $base . '<GoodsType>Комплектующие</GoodsType><ProductsType>Контроллеры</ProductsType>';
+}
+
+const STORE_HASHTAG = '#демомагазин';
+const AVITO_STOCK_WARRANTY = [
+    'Гарантия — 7 дней.',
+    'Гарантия не распространяется на механические повреждения, возникшие после получения товара, в том числе при установке.',
+];
+
+function stock_avito_description(string $name, string $donor, string $defect, string $art, array $models, array $numbers, string $brand): string {
+    $marking = $numbers[0] ?? '';
+    $intro = $brand !== '' ? ' для ноутбуков ' . $brand : '';
+    $name = trim((string)preg_replace('~\(\s*б\s*/\s*у\s*\)|(?<!\p{L})б\s*/\s*у(?!\p{L})~iu', '', $name));
+    $name = rtrim($name, " .");
+    if ($marking !== '' && mb_stripos($name, $marking) === false) $name .= ' ' . $marking;
+    $lines = [$name . $intro . '.'];
+    if ($donor !== '') $lines[] = 'С разбора ноутбука ' . $donor . '.';
+    if (trim($defect) !== '') $lines[] = 'Дефект: ' . rtrim(trim($defect), '.') . '.';
+    if ($numbers) $lines = [...$lines, '', 'Парт-номера: ' . implode(', ', $numbers)];
+    if ($models) $lines = [...$lines, '', 'Подходит для моделей:', ...array_map(fn($model) => '• ' . $model, $models)];
+    return implode("\n", [...$lines, '', 'Артикул: ' . $art, '',
+        ...AVITO_STOCK_WARRANTY, '',
+        'Отправка по всей России: Авито Доставка и любые транспортные компании.',
+        'Самовывоз: Демо-город.', '',
+        'Также занимаемся ремонтом и скупкой ноутбуков в любом состоянии.',
+        'Больше запчастей для ноутбуков в профиле.', '', STORE_HASHTAG]);
+}
+
+function stock_market_description(string $name, string $brand, string $art, string $primary,
+    array $numbers, array $models, array $fit = [], string $defect = ''): string {
+    $name = rtrim(oz_clean(trim($name), false), ' .');
+    if ($primary !== '' && mb_stripos($name, $primary) === false) $name .= ' ' . $primary;
+    $blocks = [$name . ($brand !== '' ? ' для ноутбуков ' . $brand : ' для ноутбука') . '.'];
+    if ($numbers) $blocks[] = 'Парт-номера: ' . implode(', ', $numbers);
+    if ($models) $blocks[] = "Совместимые модели:\n— " . implode("\n— ", $models);
+    if ($fit) $blocks[] = implode("\n", $fit);
+    if (trim($defect) !== '') $blocks[] = 'Дефект: ' . trim(preg_replace('~^Дефект\s*:\s*~iu', '', trim($defect)));
+    $blocks[] = 'Перед покупкой сверьте парт-номер на своей детали.';
+    if ($art !== '') $blocks[] = 'Артикул продавца: ' . $art;
+    return marketplace_description_without_warranty(implode("\n\n", $blocks));
+}
+
+function avito_description(string $text): string {
+    $text = trim($text);
+    if ($text === '' || preg_match('~(?<![\p{L}\p{N}_])#демомагазин(?![\p{L}\p{N}_])~iu', $text)) return $text;
+    return $text . "\n\n" . STORE_HASHTAG;
+}
+
+function avito_ad(string $art, string $title, string $text, int $price, string $cat, string $tname, array $photos, string $condition): string {
+    $lines = preg_split('~\r?\n~', avito_description($text));
+    $desc = implode(' ', array_map(fn($l) => trim($l) === '' ? '<p><br></p>' : '<p>' . htmlspecialchars(trim($l), ENT_QUOTES, 'UTF-8') . '</p>', $lines));
+    $desc = str_replace(']]>', '', $desc);
+    return '<Ad><Id>' . $art . '</Id><Address>DEMO</Address>' . avito_cat($cat, $tname !== '' ? $tname : $title)
+        . '<AdType>Продаю своё</AdType><Condition>' . $condition . '</Condition><CountryExpedition>Россия</CountryExpedition>'
+        . '<Title>' . avito_xml_value($title) . '</Title><Description><![CDATA[' . $desc . ']]></Description><Price>' . $price . '</Price><Images>'
+        . implode('', array_map(fn($p) => '<Image url="https://shop.invalid' . avito_xml_value($p) . '"/>', $photos)) . '</Images></Ad>';
+}
+
+function avito_title(string $title): string {
+    return mb_strlen($title) > 50 ? rtrim(mb_substr($title, 0, 50)) : $title;
+}
+
+const OZ_CAT = 60358593; const OZ_TYPE = 970665294;
+const NOTEBOOK_PART_LISTING_TYPE = 'Корпусный элемент ноутбука';
+const NOTEBOOK_PARTS_CUSTOMS = '8473308000';
+const OZ_CUSTOMS_VALUE = '8473308000 - Прочие, части и принадлежности машин товарной позиции 8471';
+const OZ_UJ890_DVD_CAT = 17028646;
+const OZ_UJ890_DVD_TYPE = 95557;
+const OZ_UJ890_DVD_CUSTOMS = '8471703000';
+const OZ_UJ890_DVD_CUSTOMS_ID = 971399760;
+const OZ_UJ890_DVD_CUSTOMS_VALUE = '8471703000 - Блоки вычислительных машин, устройства запоминающие на дисках, оптические включая магнитооптические';
+const OZ_CUSTOMS_ID = 971399774;
+const YM_NOTEBOOK_CATEGORY = 91077;
+const LISTING_PACKAGES = [
+    'small' => ['depth' => 180, 'width' => 135, 'height' => 15, 'weight' => 100, 'packing' => 15],
+    'medium' => ['depth' => 250, 'width' => 180, 'height' => 40, 'weight' => 250, 'packing' => 20],
+    'large' => ['depth' => 420, 'width' => 330, 'height' => 42, 'weight' => 550, 'packing' => 30],
+];
+const OZ_HASHTAGS_ATTR = 23171;
+const OZ_BRANDS = ['panasonic' => 5065052, 'atheros' => 971327709, 'asus' => 5136992, 'lenovo' => 5078458, 'hp' => 5105226, 'dell' => 115859380, 'acer' => 115873519, 'samsung' => 5060050, 'toshiba' => 5133741, 'msi' => 5085607, 'gateway' => 971329182, 'clevo' => 970844517, 'honor' => 5613912, 'huawei' => 115859362, 'xiaomi' => 115721182, 'apple' => 115859393, 'sony' => 5105404, 'fujitsu' => 5077697, 'medion' => 970844725, 'packard bell' => 115873393];
+const OZ_NOBRAND = 126745801;
+const BIG_RE = '~^(Поддон|Топкейс|Крышка матрицы|Рамка матрицы|Нижняя крышка|Клавиатура)~u';
+function oz_attr(int $id, $val, int $dict = 0): array { return ['complex_id' => 0, 'id' => $id, 'values' => [['dictionary_value_id' => $dict, 'value' => (string)$val]]]; }
+// Ozon/Маркет: без цвета, состояния и «оригинал» в текстах (правило пользователя)
+function oz_clean(string $s, bool $multi): string {
+    if ($multi) { $ls = preg_split('~\R~u', $s); $ls = array_filter($ls, fn($l) => !preg_match('~цвет|оригинал|б/у|состояни~iu', $l)); $s = implode("\n", $ls); }
+    $s = preg_replace('~\b(?:space\s*gr[ae]y|silver|black|white|gr[ae]y|blue|gold|rose\s*gold|pink|red|green|dark\s*gr[ae]y|оригинал(?:ьный|ьная|ьное)?)\b~iu', '', $s);
+    $s = preg_replace('~(?<![\p{L}])(?:черн|чёрн|бел|сер|серебрист|син|золот|красн|розов|голуб|зелен|зелён|темно-сер|тёмно-сер)(?:ый|ая|ое|ые|ого|ий|яя|ее|ой)(?![\p{L}])~iu', '', $s);
+    $s = preg_replace(['~[ \t]{2,}~u', '~ ([,.)])~u', '~\( *\)~u', '~\n{3,}~u'], [' ', '$1', '', "\n\n"], $s);
+    return trim($s);
+}
+function oz_description_markup(string $text): string {
+    $plain = htmlspecialchars($text, ENT_NOQUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    return str_replace(["\r\n", "\r", "\n"], '<br>', $plain);
+}
+
+function marketplace_description_without_warranty(string $text): string {
+    $warranty = '~(?<!\p{L})(?:гаранти(?:я|и|ю|ей|й\p{L}*)|гарантен\p{L}*|warrant(?:y|ies))(?!\p{L})~iu';
+    if (!preg_match($warranty, $text)) return $text;
+    $blocks = preg_split('~\R{2,}|(?:<br\s*/?>\s*){2,}~iu', trim($text));
+    foreach ($blocks as &$block) {
+        $lines = preg_split('~\R|<br\s*/?>~iu', $block);
+        if (isset($lines[0]) && preg_match('~^(?:\s*<[^>]+>)*\s*(?:гаранти(?:я|й\p{L}*)|warranty)(?!\p{L})~iu', $lines[0])) {
+            $block = '';
+            continue;
+        }
+        $block = implode("\n", array_filter($lines, static fn(string $line): bool => !preg_match($warranty, $line)));
+    }
+    unset($block);
+    return implode("\n\n", array_filter($blocks, static fn(string $block): bool => trim($block) !== ''));
+}
+function oz_group(mixed $group): ?array {
+    if ($group === null) return null;
+    if (!is_array($group) || !is_string($group['model'] ?? null) || trim($group['model']) === '' ||
+        mb_strlen(trim($group['model'])) > 60 || !is_string($group['color'] ?? null) || trim($group['color']) === '' ||
+        !is_int($group['colorId'] ?? null) || $group['colorId'] <= 0) {
+        throw new InvalidArgumentException('Для группы Ozon укажите короткую модель и цвет из справочника категории.');
+    }
+    return ['model' => trim($group['model']), 'color' => trim($group['color']), 'colorId' => $group['colorId']];
+}
+
+function oz_stock_excluded(string $category, string $name = ''): bool {
+    $text = mb_strtolower(trim($category . ' ' . $name));
+    if (preg_match('~(^| )(матрица|материнская плата|блок питания|аккумулятор|акб)\b~u', $text)) return true;
+    foreach ([$category,$name] as $value) {
+        if (preg_match('~^(?:lcd\s+panel\b|дисплейная\s+панель(?:\s|$)|экран(?:\s|$))~iu', trim($value))) return true;
+    }
+    return false;
+}
+
+function oz_stock_type(string $category, string $name = ''): ?int {
+    return oz_stock_excluded($category, $name) ? null : OZ_TYPE;
+}
+
+function listing_internal_wireless(string $category, string $name): bool {
+    foreach ([$category, $name] as $value) {
+        if (preg_match('~^(?:(?:модуль|плата)\s+(?:wi[\p{Pd}\s]?fi|wlan|bluetooth)|(?:wi[\p{Pd}\s]?fi|wlan|bluetooth)\s+модуль)~iu', trim($value))) return true;
+    }
+    return false;
+}
+
+function listing_independent_component(string $category, string $name): bool {
+    if (listing_internal_wireless($category,$name)) return true;
+    foreach ([$category,$name] as $value) {
+        if (preg_match(
+            '~^(?:матриц(?:а|ы)(?:\s|$)|lcd\b|дисплей(?:\s|$)|экран(?:\s|$)|накопител|ж[ёе]стк|(?:диск\s+)?(?:hdd|ssd|nvme|m\.2)\b'
+            .'|оперативн|(?:модуль|планка)\s+памят|память(?:\s|$)|озу(?:\s|$)|ram\b|so[\p{Pd}\s]?dimm\b|ddr[2-5]\b'
+            .'|(?:wi[\p{Pd}\s]?fi|wlan|bluetooth)\s+адаптер|адаптер\s+(?:wi[\p{Pd}\s]?fi|wlan|bluetooth)'
+            .'|блок питания|аккумулятор|процессор|графическ)~iu',trim($value))) return true;
+    }
+    return false;
+}
+
+function listing_package_kind(string $category, string $name = ''): string {
+    $text = mb_strtolower(trim($category . ' ' . $name));
+    if (preg_match('~\b(?:dvd|cd[ -]?(?:rom|rw))\b|привод\s+cd\b|оптическ|дисковод~u', $text)) return 'manual';
+    if (preg_match('~сервисн|заглуш|накладк|шлейф|антенн|wi-?fi|веб-камер|салазк|разъ[её]м|плата|аудиоплат~u', $text)) return 'small';
+    if (preg_match('~поддон|рамк\p{L}* матриц|крышк\p{L}* матриц|топкейс|клавиатур|петл~u', $text)) return 'large';
+    if (preg_match('~радиатор|кулер|охлажден|привод|dvd|оптическ|динамик|сабвуфер~u', $text)) return 'medium';
+    return 'small';
+}
+
+function listing_package_template(string $category, string $name = ''): ?array {
+    $pack = LISTING_PACKAGES[listing_package_kind($category, $name)] ?? null;
+    if ($pack === null) return null;
+    unset($pack['packing']);
+    return $pack;
+}
+
+function oz_stock_customs(string $category, string $name): ?string {
+    return oz_stock_excluded($category, $name) ? null : NOTEBOOK_PARTS_CUSTOMS;
+}
+
+function oz_stock_uj890_dvd(string $category, string $manufacturer, string $pn, string $execution): bool {
+    return mb_strtolower(trim($category)) === 'привод dvd' && strcasecmp(trim($manufacturer), 'Panasonic') === 0
+        && strcasecmp(trim($pn), 'UJ890') === 0
+        && preg_match('~\A(?:Модель UJ890,\h*исполнение\h+)?ADAL-A\.?\z~iu', trim($execution)) === 1;
+}
+
+function oz_item(string $art, array $oz, array $photos, string $cat, string $tname, int $qty, bool $uj890Dvd = false): array {
+    $stockTemplate = ($oz['stockTemplate'] ?? false) === true;
+    $type = $stockTemplate ? oz_stock_type($cat, $tname) : OZ_TYPE;
+    if ($type === null) {
+        throw new InvalidArgumentException('Матрица, плата, блок питания и аккумулятор на Ozon не публикуются.');
+    }
+    if ($uj890Dvd && (!$stockTemplate || $qty !== 0)) {
+        throw new LogicException('Исключение для DVD разрешено только для новой карточки с нулевой доступностью.');
+    }
+    if ($uj890Dvd) $type = OZ_UJ890_DVD_TYPE;
+    $brand = trim((string)($oz['brand'] ?? '')); $bid = OZ_BRANDS[mb_strtolower($brand)] ?? 0;
+    $pack = isset($oz['package']) ? listing_package($oz['package']) : listing_package_template($cat, $tname);
+    if ($pack === null) throw new InvalidArgumentException('Для оптического привода укажите фактические размеры и массу в упаковке.');
+    [$d, $w, $h, $g] = [$pack['depth'], $pack['width'], $pack['height'], $pack['weight']];
+    $model = trim((string)($oz['model'] ?? '')) ?: 'Ноутбук';
+    $shortModel = mb_substr($model, 0, 60);
+    $modelName = $stockTemplate ? $shortModel : $shortModel . '_' . $art;
+    $modelIncludesBrand = $bid && str_starts_with(mb_strtolower($shortModel), mb_strtolower($brand) . ' ');
+    $similarName = trim(($bid && !$modelIncludesBrand ? $brand . ' ' : '') . $shortModel);
+    $color = $stockTemplate ? null : oz_attr(10096, 'черный', 61574);
+    $group = oz_group($oz['group'] ?? null);
+    if ($group !== null) {
+        $modelName = $similarName = $group['model'];
+        $color = oz_attr(10096, $group['color'], $group['colorId']);
+    }
+    $oz['name'] = oz_clean((string)$oz['name'], false);
+    if (!$stockTemplate) $oz['text'] = oz_clean((string)$oz['text'], true);
+    $name = mb_substr(trim((string)$oz['name']), 0, 250);
+    $attrs = [oz_attr(9048, $modelName), oz_attr(4180, $name),
+        oz_attr(4191, oz_description_markup(marketplace_description_without_warranty((string)$oz['text']))),
+        oz_attr(23536, 'false'), oz_attr(4497, $g), oz_attr(9024, $art)];
+    if ($stockTemplate || $group !== null) $attrs[] = oz_attr(22390, $similarName);
+    if ($uj890Dvd) {
+        $attrs[] = oz_attr(22232, OZ_UJ890_DVD_CUSTOMS_VALUE, OZ_UJ890_DVD_CUSTOMS_ID);
+    } elseif (!$stockTemplate || oz_stock_customs($cat, $tname) !== null) {
+        $attrs[] = oz_attr(22232, OZ_CUSTOMS_VALUE, OZ_CUSTOMS_ID);
+    }
+    $partNumbers = array_filter((array)($oz['pns'] ?? []), 'is_string');
+    array_unshift($partNumbers, (string)($oz['pn'] ?? ''));
+    $partNumbers = array_unique(array_filter(array_map('trim', $partNumbers), static fn(string $pn): bool => $pn !== ''));
+    if ($partNumbers) $attrs[] = oz_attr(4381, implode(', ', $partNumbers));
+    $attrs[] = oz_attr(8229, $uj890Dvd ? 'Оптический привод' : NOTEBOOK_PART_LISTING_TYPE, $type);
+    $attrs[] = oz_attr(85, $bid ? $brand : 'Нет бренда', $bid ?: OZ_NOBRAND);
+    if ($color !== null) $attrs[] = $color;
+    if (!$stockTemplate) {
+        $attrs[] = oz_attr(4389, 'Китай', 90296);
+        $attrs[] = oz_attr(4384, 'OEM');
+        $attrs[] = oz_attr(OZ_HASHTAGS_ATTR, STORE_HASHTAG);
+    } elseif (!empty($oz['contents'])) {
+        $attrs[] = oz_attr(4384, $oz['contents']);
+    }
+    $imgs = array_map(fn($p) => 'https://shop.invalid' . $p, $photos);
+    return ['attributes' => $attrs, 'description_category_id' => $uj890Dvd ? OZ_UJ890_DVD_CAT : OZ_CAT, 'type_id' => $type, 'name' => $name, 'offer_id' => $art,
+        'price' => (string)(int)$oz['price'], 'old_price' => (string)(int)$oz['old'], 'currency_code' => 'RUB', 'vat' => '0',
+        'height' => $h, 'depth' => $d, 'width' => $w, 'dimension_unit' => 'mm', 'weight' => $g, 'weight_unit' => 'g',
+        'primary_image' => $imgs[0] ?? '', 'images' => array_slice($imgs, 1, 14)];
+}
+
+function ym_offer(string $art, array $oz, array $photos, string $cat, string $tname): array {
+    $fallback = listing_package_template($cat, $tname);
+    $price = (int)$oz['ymPrice']; $oz['name'] = oz_clean((string)($oz['ymName'] ?? $oz['name']), false);
+    $description = (string)($oz['ymText'] ?? $oz['text']);
+    if (($oz['stockTemplate'] ?? false) !== true) $description = oz_clean($description, true);
+    $offer = ['offerId' => $art, 'name' => mb_substr((string)$oz['name'], 0, 250), 'marketCategoryId' => YM_NOTEBOOK_CATEGORY,
+        'pictures' => array_map(fn($p) => 'https://shop.invalid' . $p, $photos), 'vendor' => (string)(($oz['brand'] ?? '') ?: 'Нет бренда'),
+        'description' => marketplace_description_without_warranty($description), 'manufacturerCountries' => ['Китай'], 'vendorCode' => (string)($oz['pn'] ?? ''),
+        'commodityCodes' => [['code' => oz_stock_customs($cat, $tname) ?? NOTEBOOK_PARTS_CUSTOMS, 'type' => 'CUSTOMS_COMMODITY_CODE']],
+        'basicPrice' => ['value' => $price, 'currencyId' => 'RUR', 'discountBase' => (int)($oz['ymOld'] ?? $oz['old'])]];
+    if (($oz['stockTemplate'] ?? false) === true) {
+        $offer['marketCategoryId'] = YM_NOTEBOOK_CATEGORY;
+        unset($offer['manufacturerCountries']);
+        if (oz_stock_customs($cat, $tname) === null) unset($offer['commodityCodes']);
+        if (empty($oz['brand'])) unset($offer['vendor']);
+        if (empty($oz['pn'])) unset($offer['vendorCode']);
+    }
+    if (isset($oz['ymCondition'])) $offer['condition'] = $oz['ymCondition'];
+    $pack = isset($oz['package']) ? listing_package($oz['package']) : $fallback;
+    if ($pack !== null) {
+        $offer['weightDimensions'] = ['length' => $pack['depth']/10, 'width' => $pack['width']/10,
+            'height' => $pack['height']/10, 'weight' => $pack['weight']/1000];
+    }
+    return ['offer' => $offer];
+}
+
+function listing_package(mixed $input): array {
+    if (!is_array($input)) throw new InvalidArgumentException('Укажите вес и размеры упаковки.');
+    $result = [];
+    foreach (['depth','width','height','weight'] as $field) {
+        $value = $input[$field] ?? null;
+        if (!is_int($value) || $value <= 0 || $value > 1000000) {
+            throw new InvalidArgumentException('Вес в граммах и размеры в миллиметрах должны быть положительными целыми.');
+        }
+        $result[$field] = $value;
+    }
+    return $result;
+}

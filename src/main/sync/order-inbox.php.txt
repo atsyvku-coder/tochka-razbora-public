@@ -1,0 +1,541 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__ . '/sale-admission.php';
+
+function order_inbox_init(PDO $db): void {
+    $db->exec("CREATE TABLE IF NOT EXISTS order_inbox (
+        platform TEXT NOT NULL, reference TEXT NOT NULL, item_key TEXT NOT NULL, offer TEXT NOT NULL,
+        order_id TEXT, route TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL,
+        phase TEXT NOT NULL, qty INTEGER NOT NULL, line_count INTEGER NOT NULL, title TEXT NOT NULL,
+        first_seen INTEGER NOT NULL, changed_at INTEGER NOT NULL, legacy_applied_at INTEGER,
+        PRIMARY KEY(platform,reference,item_key)
+    ) WITHOUT ROWID");
+}
+
+function order_inbox_rows(PDO $db, string $platform, string $ref): array {
+    $query = $db->prepare('SELECT * FROM order_inbox WHERE platform=? AND reference=?');
+    $query->execute([$platform,$ref]);
+    return array_column($query->fetchAll(PDO::FETCH_ASSOC),null,'item_key');
+}
+
+function order_inbox_terminal(string $phase): bool {
+    return in_array($phase,['cancelled','returning','partial-return'],true);
+}
+
+function order_inbox_timestamp(string $date): ?int {
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/D', $date)) return null;
+    $time = strtotime($date);
+    return $time === false ? null : $time;
+}
+
+function order_inbox_before_baseline(array $order, int $floor): bool {
+    $time = order_inbox_timestamp((string)($order['created'] ?? ''));
+    return $time === null || $time < $floor;
+}
+
+function order_inbox_items(array $order, string $platform = '', array $before = []): array {
+    $out = [];
+    foreach ($order['items'] as $index => $item) {
+        $offer = trim((string)($item[0] ?? ''));
+        $key = $offer === '' ? 'missing:'.$index : 'sku:'.$offer;
+        $title = (string)($item[2] ?? '');
+        $listing = $platform === 'avito' ? trim((string)($item[3] ?? '')) : '';
+        $listingKey = 'avito-listing:' . $listing;
+        $lateMatch = $listing !== '' && $offer !== '' && isset($before[$listingKey]);
+        if ($listing !== '' && ($offer === '' || $lateMatch)) {
+            $key = $listingKey;
+            if ($lateMatch) $title = 'Кандидат ' . $offer . ' · ' . $title;
+            $offer = '';
+        }
+        $row = $out[$key] ?? ['offer' => $offer, 'qty' => 0, 'line_count' => 0, 'valid_quantity' => true,
+            'title' => mb_substr($title, 0, 240), 'late_match' => $lateMatch];
+        $quantity = (int)($item[1] ?? 0);
+        $row['qty'] += max(0, $quantity);
+        $row['valid_quantity'] = $row['valid_quantity'] && $quantity > 0;
+        $row['line_count']++;
+        $out[$key] = $row;
+    }
+    return $out;
+}
+
+function order_inbox_historical_offers(PDO $db, array $map): array {
+    $offers = ['ozon'=>[], 'ym'=>[]];
+    foreach ($db->query("SELECT json_extract(data,'$.art') AS art, json_extract(data,'$.ozonArt') AS offer
+        FROM docs WHERE collection='parts' AND json_extract(data,'$.ozonArt') IS NOT NULL") as $row) {
+        $offer = trim((string)$row['offer']);
+        if ($offer !== '' && !empty($row['art']) && $offer !== (string)$row['art']) $offers['ozon'][$offer][$row['art']] = true;
+    }
+    foreach ($map as $art=>$part) {
+        foreach (array_keys($offers) as $platform) {
+            $offer = trim((string)($part['offer_ids'][$platform] ?? ''));
+            if ($offer !== '' && $offer !== (string)$art) $offers[$platform][$offer][$art] = true;
+        }
+    }
+    return $offers;
+}
+
+// No automatic release on a late match, even on a terminal poll without products.
+// This fence blocks only positive writes, never a protective zero or an existing reserve.
+function order_inbox_ozon_holds(PDO $db): array {
+    if (!warehouse_catalog_has_table($db,'order_inbox')) return [];
+    $sql="SELECT DISTINCT offer FROM order_inbox WHERE platform='ozon' AND offer<>'' AND
+        reason IN ('unknown_sku','late_match_review','legacy_debit_review','legacy_to_managed_review')";
+    return array_fill_keys($db->query($sql)->fetchAll(PDO::FETCH_COLUMN),true);
+}
+
+function order_inbox_alias_holds(PDO $db,array $historicalOffers): array {
+    $held = [];
+    foreach ($db->query("SELECT DISTINCT platform, offer FROM order_inbox WHERE reason='alias_review' AND offer<>''") as $row) {
+        $held[$row['offer']] = true;
+        $held += $historicalOffers[$row['platform']][$row['offer']] ?? [];
+    }
+    return $held;
+}
+
+function order_inbox_plan(array $before, array $incoming, string $platform, array $order, string $phase,
+                          array $managed, array $map, bool $historical, int $now, bool $allocationPaused, bool $outageReview = false,
+                          array $historicalOffers = [], array $manualSales = [], array $queuedLegacy = []): array {
+    $changed = $native = $legacy = $existingOnly = $manualReview = [];
+    $terminal = order_inbox_terminal($phase);
+    $priorActive = $priorTerminal = false;
+    foreach ($before as $row) {
+        $priorTerminal = $priorTerminal || order_inbox_terminal($row['phase']);
+        $priorActive = $priorActive || ($row['phase'] !== '' && !order_inbox_terminal($row['phase']) &&
+            $row['offer'] !== '' && $row['qty'] > 0);
+    }
+    // Terminal responses can omit products. Keep native handling for earlier reservations,
+    // with an explicit fence for rows whose route does not authorize an automatic movement.
+    $allowed = $terminal ? $managed : [];
+    $omitted = array_diff_key($before, $incoming);
+    if ($terminal) foreach ($omitted as $key => $row) {
+        $incoming[$key] = $row + ['valid_quantity' => $row['qty'] > 0];
+    }
+    $phases = ['' => 0, 'reserved' => 1, 'shipped' => 2, 'sold' => 3];
+    foreach ($incoming as $key => $item) {
+        $offer = $item['offer'];
+        $old = $before[$key] ?? null;
+        if ($old && !$terminal && (order_inbox_terminal($old['phase']) ||
+            ($phase !== '' && $phases[$phase] < $phases[$old['phase']]))) continue;
+        $route = $old['route'] ?? ($offer === '' ? 'review' :
+            (isset($managed[$offer]) ? 'managed' : (isset($map[$offer]) ? 'legacy' : 'review')));
+        $reason = $old['reason'] ?? '';
+        if (!$old && $route === 'review') $reason = $offer === '' ? 'missing_sku' : 'unknown_sku';
+        if ($reason === 'unknown_sku' && (isset($managed[$offer]) || isset($map[$offer]))) $reason = 'late_match_review';
+        if ($route === 'legacy' && isset($managed[$offer])) $reason = 'legacy_to_managed_review';
+        if ($reason === 'managed_link_missing' && isset($managed[$offer])) $reason = '';
+        if ($reason === 'status_unknown' && $phase !== '') $reason = '';
+        if ($reason === '' && !$old && $outageReview) $reason = 'outage_review';
+        if ($reason === '' && !$old && $priorTerminal && !$terminal) $reason = 'terminal_review';
+        if ($reason === '' && !$old && $omitted && !$terminal) $reason = 'sku_change_review';
+        if ($reason === '' && !$old && $historical && !$priorActive) $reason = 'historical_review';
+        $outsideAvitoScope = $platform === 'avito' && isset($order['avitoPilotArticles']) &&
+            !isset($order['avitoPilotArticles'][$offer]) && !isset($order['avitoOperationalArticles'][$offer]);
+        if ($reason === '' && ($outsideAvitoScope || (!$old && $allocationPaused))) $reason = 'rollback_review';
+        if ($reason === '' && $route === 'managed' && !isset($managed[$offer])) $reason = 'managed_link_missing';
+        if ($reason === '' && $phase === '') $reason = 'status_unknown';
+        if ($reason === '' && !$terminal && (!$item['valid_quantity'] || $item['qty'] > 999999 ||
+            ($old && $old['qty'] !== $item['qty']))) {
+            $reason = 'quantity_review';
+        }
+        // The short seen cache can evict an old reference. After restoring receipts,
+        // an existing inbox line without one cannot prove that the debit is still due.
+        // An identical event already queued in this poll is deduplicated by order_id.
+        if ($reason === '' && $platform === 'ozon' && $route === 'legacy' && $old &&
+            $old['legacy_applied_at'] === null && !isset($queuedLegacy[$old['order_id']])) {
+            $reason = 'legacy_debit_review';
+        }
+        if ($reason === '' && $terminal && $route === 'legacy' && empty($old['legacy_applied_at'])) $reason = 'terminal_review';
+        if (isset($historicalOffers[$offer])) {
+            // These offers may have the same number as a different local article.
+            $route = $old['route'] ?? 'review';
+            $reason = 'alias_review';
+        }
+        if ($platform === 'avito' && str_starts_with($key, 'avito-listing:')) {
+            $reason = !empty($item['late_match']) || $reason === 'late_match_review' ? 'late_match_review' : 'avito_listing_review';
+        }
+        if (isset($manualSales[$offer]) || str_starts_with($reason, 'manual_sale_')) {
+            $route = 'review';
+            $reason = $manualSales[$offer] ?? $reason;
+            if ($terminal && $reason === 'manual_sale_applied') $reason = 'manual_sale_return_review';
+            $manualReview[$offer] = true;
+        }
+
+        $row = ['platform' => $platform, 'reference' => $order['id'], 'item_key' => $key, 'offer' => $offer,
+            'order_id' => $offer === '' ? null : sync_warehouse_order_prefix($platform, $order['id']).hash('sha256', $offer),
+            'route' => $route, 'reason' => $reason, 'status' => (string)($order['status'] ?? ''),
+            'phase' => $phase === '' ? ($old['phase'] ?? '') : $phase,
+            'qty' => $terminal && $old ? $old['qty'] : $item['qty'], 'line_count' => $item['line_count'],
+            'title' => $item['title'], 'first_seen' => $old['first_seen'] ?? $now, 'changed_at' => $old['changed_at'] ?? $now,
+            'legacy_applied_at' => $old['legacy_applied_at'] ?? null];
+        if ($row !== $old) {
+            $row['changed_at'] = $now;
+            $changed[$key] = $row;
+        }
+
+        $existingRoute = in_array($reason, ['historical_review', 'rollback_review'], true) ||
+            ($terminal && in_array($reason, ['quantity_review', 'outage_review'], true));
+        if ($route === 'managed' && isset($managed[$offer]) && $phase !== '' && ($reason === '' || $existingRoute)) {
+            $allowed[$offer] = $managed[$offer];
+            $native[] = [$offer, $row['qty'], $row['title']];
+            if ($existingRoute || $allocationPaused) $existingOnly[$offer] = true;
+        } elseif ($terminal) {
+            unset($allowed[$offer]);
+        }
+        if (!$terminal && !$allocationPaused && $route === 'legacy' && $reason === '' &&
+            !$row['legacy_applied_at'] && isset($map[$offer])) {
+            $legacy[] = [$offer, $row['qty'], $row['title']];
+        }
+    }
+    return ['changed' => $changed, 'managed' => $allowed, 'native' => $native,
+        'legacy' => $legacy, 'existingOnly' => $terminal ? true : $existingOnly, 'manualReview' => $manualReview];
+}
+
+/** Only a fresh, exact reference to the approved first 99041 listing can advance from manual review. */
+function order_inbox_first_avito_rekey(array $before,array $order,?string $phase,int $now): ?array {
+    $first = $order['avito_first_positive_99041'] ?? null;
+    $listing = $first['listing'] ?? null;
+    $opened = $first['openedAt'] ?? null;
+    $created = order_inbox_timestamp((string)($order['created'] ?? ''));
+    $phases = [''=>0,'reserved'=>1,'shipped'=>2,'sold'=>3];
+    if (!is_string($listing) || ($order['avitoPilotArticles'][99041] ?? null) !== $listing ||
+        !is_int($opened) || $created === null || $created < $opened || $created > $now ||
+        !isset($phases[$phase]) || $phases[$phase] === 0 || isset($before['sku:99041'])) return null;
+    $key = 'avito-listing:'.$listing;
+    $row = $before[$key] ?? [];
+    if (($row['route'] ?? null) !== 'review' || ($row['reason'] ?? null) !== 'avito_listing_review' || $row['offer'] !== '' ||
+        $row['order_id'] !== null || $row['legacy_applied_at'] !== null || $row['first_seen'] < $opened ||
+        $row['qty'] !== 1 || $row['line_count'] !== 1 || !isset($phases[$row['phase']]) ||
+        $phases[$row['phase']] > $phases[$phase]) return null;
+    $matching = array_values(array_filter($order['items'],static fn(array $item): bool => ($item[3] ?? null) === $listing));
+    if (count($matching) !== 1 || $matching[0][0] !== '99041' || $matching[0][1] !== 1) return null;
+    return [$key,array_replace($row,['item_key'=>'sku:99041','offer'=>'99041',
+        'order_id'=>sync_warehouse_order_prefix('avito',(string)$order['id']).hash('sha256','99041'),
+        'route'=>'managed','reason'=>'','changed_at'=>$now])];
+}
+
+// A listing can explain its own admission blocker only if no second order or line is present.
+function order_inbox_pending_avito(PDO $db,string $listing,int $now): ?string {
+    $q=$db->prepare("SELECT * FROM order_inbox WHERE platform='avito' AND item_key=? LIMIT 2");
+    $q->execute(['avito-listing:'.$listing]);
+    $rows=$q->fetchAll(PDO::FETCH_ASSOC);
+    if (count($rows)!==1) return null;
+    $row=$rows[0];
+    if ($row['route']!=='review' || $row['reason']!=='avito_listing_review' || $row['phase']!=='reserved' ||
+        sync_order_state('avito',$row)!=='reserved' || $row['qty']!==1 || $row['line_count']!==1 ||
+        $row['offer']!=='' || $row['order_id']!==null || $row['legacy_applied_at']!==null ||
+        $row['first_seen']<$now-900 || $row['first_seen']>$now || !preg_match('/^[1-9][0-9]{7,31}$/D',$row['reference']) ||
+        count(order_inbox_rows($db,'avito',$row['reference']))!==1) return null;
+    return $row['reference'];
+}
+
+// A late link is evidence only for an already opened, approved QR route. Do not match by title,
+// SKU alone, an older closed order or an unverified legacy listing. Leave 99041 on its original path.
+function order_inbox_late_avito(PDO $db,array $before,array $order,?string $phase,array $managed,
+                               array $map,array $historicalOffers,int $now,?array $discovery=null): ?array {
+    if ($phase!=='reserved' || count($before)!==1 || count($order['items'])!==1 ||
+        !is_int($order['avitoOperationalSince']??null) || !preg_match('/^[0-9]{8,32}$/D',(string)$order['id'])) return null;
+    $item=$order['items'][0];
+    $art=(string)($item[0]??'');
+    $listing=(string)($item[3]??'');
+    $key='avito-listing:'.$listing;
+    $old=$before[$key]??null;
+    $part=$map[$art]??[];
+    $marker=$part['revision_routes']['avito']??[];
+    $created=order_inbox_timestamp((string)($order['created']??''));
+    $opened=$marker['openedAt']??null;
+    if (!$old || $art==='99041' || !isset($managed[$art]) || isset($historicalOffers[$art]) ||
+        !preg_match('/^[1-9][0-9]*$/D',$listing) || ($item[1]??null)!==1 ||
+        ($order['avitoOperationalArticles'][$art]??null)!==$listing ||
+        !is_int($opened) || $opened<1 || $created===null || $created<$opened ||
+        $created<=$order['avitoOperationalSince'] || $created>$now || $created<$now-900 ||
+        $old['first_seen']<$created || $old['first_seen']>$now || $old['route']!=='review' ||
+        !in_array($old['reason'],['avito_listing_review','late_match_review'],true) || $old['phase']!=='reserved' || $old['qty']!==1 ||
+        $old['line_count']!==1 || $old['offer']!=='' || $old['order_id']!==null || $old['legacy_applied_at']!==null ||
+        ($marker['id']??'')!==$listing || (string)($part['avito']??'')!==$listing ||
+        (string)($part['sale_ids']['avito']??'')!==$listing || !empty($part['sale_hold']['avito']) ||
+        !empty($part['sale']['avito']) && $part['sale']['avito']!=='ready') return null;
+    require_once __DIR__.'/revision-channels.php';
+    $c=cfg();
+    if (empty($c['enabled']) || !empty($c['dry']) || empty($c['avito_id']) ||
+        ($c['avito_operational_t0']??null)!==$order['avitoOperationalSince'] ||
+        !revision_channel_scope_matches($marker['scope']??'','avito',$c) ||
+        !revision_channel_exists($db,'revision_channel_routes') || !revision_channel_exists($db,'revision_channel_checks') ||
+        !revision_channel_exists($db,'revision_channel_jobs') || empty($marker['approval'])) return null;
+    $links=stock_listing_bindings_read();
+    $bound=(string)($links[$art]['avito']??'');
+    if ($bound!==$listing && ($discovery===null || $bound!=='')) return null;
+    foreach ([$map,$links] as $set) foreach ($set as $other=>$entry) {
+        if ((string)$other!==$art && ((string)($entry['avito']??'')===$listing ||
+            (string)($entry['revision_routes']['avito']['id']??'')===$listing ||
+            (string)($entry['sale_ids']['avito']??'')===$listing)) return null;
+    }
+    $q=$db->prepare("SELECT r.*,c.data AS proof FROM revision_channel_routes r
+        LEFT JOIN revision_channel_checks c ON c.art=r.art AND c.channel=r.channel
+        WHERE r.channel='avito' AND r.listing=?");
+    $q->execute([$listing]);
+    $rows=$q->fetchAll(PDO::FETCH_ASSOC);
+    $r=$rows[0]??[];
+    if (count($rows)!==1 || $r['art']!==$art || $r['approval']!==$marker['approval'] ||
+        $r['scope']!==$marker['scope'] || revision_channel_is_clear($db,$r)) return null;
+    $proof=json_decode((string)$r['proof'],true);
+    $checked=strtotime((string)($proof['checkedAt']??''));
+    if (($proof['id']??'')!==$listing || empty($proof['ready']) || $checked<$opened || $checked<$now-900 ||
+        $checked>$now || !in_array($proof['state']??'',['active','unavailable'],true)) return null;
+    $q=$db->prepare("SELECT result,input FROM revision_channel_jobs WHERE art=? AND channel='avito' AND approval=?");
+    $q->execute([$art,$r['approval']]);
+    $saved=$q->fetch(PDO::FETCH_ASSOC);
+    if (!$saved) return null;
+    $job=json_decode($saved['result'],true);
+    // During first discovery the route update is still uncommitted. Only its own freshly
+    // checked job may complete the binding, and it must reserve the original approved QR.
+    if ($discovery!==null && ($discovery['art']!==$art || $discovery['approval']!==$r['approval'] ||
+        $discovery['channel']!=='avito' || $discovery['input']!==$saved['input'] || $discovery['result']!==$saved['result'] ||
+        order_inbox_pending_avito($db,$listing,$now)!==$order['id'])) return null;
+    if (($discovery===null && !in_array($job['state']??'',['waiting','verified'],true)) || !empty($job['readOnly']) ||
+        sale_admission_get($db,$art,true) || sync_avito_manual_evidence($db,$order,[$art=>1])) return null;
+    $id=sync_warehouse_order_prefix('avito',(string)$order['id']).hash('sha256',$art);
+    $pool=revision_channel_pool($db,$art,'avito')??[];
+    if (warehouse_catalog_document($db,'stockOrders',$id) || count($pool)!==1 ||
+        array_keys($pool)!==array_keys(revision_channel_pool($db,$art)??[])) return null;
+    return [$key,array_replace($old,['item_key'=>'sku:'.$art,'offer'=>$art,'order_id'=>$id,
+        'route'=>'managed','reason'=>'','changed_at'=>$now])];
+}
+
+function order_inbox_move_avito(PDO $db,string $ref,array $rekey): void {
+    [$key,$row]=$rekey;
+    $move=$db->prepare("UPDATE order_inbox SET item_key=?,offer=?,order_id=?,route=?,reason=?,changed_at=?
+        WHERE platform='avito' AND reference=? AND item_key=?");
+    $move->execute([$row['item_key'],$row['offer'],$row['order_id'],$row['route'],$row['reason'],$row['changed_at'],$ref,$key]);
+    if ($move->rowCount()!==1) throw new DomainException('Строка заказа Авито изменилась во время привязки.');
+}
+
+function order_inbox_register(PDO $db, string $platform, array $order, ?string $phase,
+                              array $managed, array $map, bool $historical, int $now, bool $allocationPaused = false, bool $outageReview = false,
+                              array $historicalOffers = [], array $queuedLegacy = []): array {
+    $ref = (string)$order['id'];
+    $make = static function () use ($db,$platform,$ref,$order,$phase,$managed,$map,$historical,$now,$allocationPaused,$outageReview,$historicalOffers,$queuedLegacy) {
+        $before = order_inbox_rows($db,$platform,$ref);
+        $rekey = $platform === 'avito' && isset($managed[99041]) && !$allocationPaused && !$outageReview
+            ? order_inbox_first_avito_rekey($before,$order,$phase,$now) : null;
+        if ($rekey===null && $platform==='avito' && !$allocationPaused && !$outageReview && $before) {
+            $rekey=order_inbox_late_avito($db,$before,$order,$phase,$managed,$map,$historicalOffers,$now);
+        }
+        if ($rekey !== null) {
+            unset($before[$rekey[0]]);
+            $before[$rekey[1]['item_key']] = $rekey[1];
+        }
+        $items = order_inbox_items($order, $platform, $before);
+        $avitoArticles = [];
+        if ($platform === 'avito') {
+            $evidenceItems = order_inbox_terminal($phase ?? '') ? $items + $before : $items;
+            foreach ($evidenceItems as $item) if ($item['offer'] !== '') $avitoArticles[$item['offer']] = $item['qty'];
+        }
+        $plan = order_inbox_plan($before,$items,$platform,$order,$phase ?? '',$managed,$map,$historical,$now,
+            $allocationPaused,$outageReview,$historicalOffers,sync_avito_manual_evidence($db, $order, $avitoArticles),$queuedLegacy);
+        $plan['avitoArticles'] = $avitoArticles;
+        $plan['firstAvitoRekey'] = $rekey;
+        return sale_admission_review_inbox($db,$plan,$platform,$order);
+    };
+    $plan = $make();
+    if (!$plan['changed'] && $plan['firstAvitoRekey'] === null) return $plan;
+    return stock_transaction($db, static function () use ($db,$make,$ref): array {
+        $plan = $make();
+        if ($plan['firstAvitoRekey'] !== null) order_inbox_move_avito($db,$ref,$plan['firstAvitoRekey']);
+        order_inbox_write_rows($db, $plan['changed']);
+        return $plan;
+    });
+}
+
+function order_inbox_write_rows(PDO $db, array $rows): void {
+    if (!$rows) return;
+    $upsert = $db->prepare('INSERT INTO order_inbox VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(platform,reference,item_key) DO UPDATE SET route=excluded.route,reason=excluded.reason,
+        status=excluded.status,phase=excluded.phase,qty=excluded.qty,line_count=excluded.line_count,title=excluded.title,
+        changed_at=excluded.changed_at');
+    foreach ($rows as $row) $upsert->execute(array_values($row));
+}
+
+// State and quantity are saved atomically before a receipt is acknowledged in SQLite.
+function order_inbox_accept_legacy(PDO $db, array $receipts): void {
+    if (!$receipts) return;
+    stock_transaction($db,static function () use ($db,$receipts): void {
+        $update=$db->prepare("UPDATE order_inbox SET legacy_applied_at=? WHERE platform=? AND reference=? AND item_key=?
+            AND route='legacy' AND legacy_applied_at IS NULL");
+        foreach ($receipts as [$platform,$reference,$offer,$at]) $update->execute([$at,$platform,$reference,'sku:'.$offer]);
+    });
+}
+
+function order_inbox_review_source(bool $owner=false): string {
+    // A one-unit order can also leave a multi-unit warehouse row untouched.
+    // Match the owner's measured differences before pagination. Keep the digest unchanged.
+    $legacy=$owner ? " OR (i.platform='ozon' AND i.route='legacy'
+        AND i.phase IN ('reserved','shipped') AND d.id IS NULL
+        AND (i.qty>1 OR (i.qty=1 AND i.offer IN (SELECT value FROM json_each(:differences)))))" : '';
+    return "FROM order_inbox i LEFT JOIN docs d ON d.collection='stockOrders' AND d.id=i.order_id
+        WHERE i.reason<>'manual_sale_applied' AND
+          ((i.reason<>'' AND NOT (i.route='managed' AND i.reason IN ('historical_review','rollback_review') AND d.id IS NOT NULL
+             AND (i.platform<>'avito' OR COALESCE(json_array_length(d.data,'$.partIds'),0)>0)))
+          OR (i.route='legacy' AND i.legacy_applied_at IS NULL) $legacy OR
+          (i.route='managed' AND (d.id IS NULL OR COALESCE(json_extract(d.data,'$.error'),'')<>'')))";
+}
+
+function order_inbox_review_count(PDO $db,bool $owner=false,array $differences=[]): int {
+    $query=$db->prepare('SELECT count(*) '.order_inbox_review_source($owner));
+    if ($owner) $query->bindValue(':differences',json_encode($differences,JSON_THROW_ON_ERROR));
+    $query->execute();
+    return (int)$query->fetchColumn();
+}
+
+function order_inbox_review(PDO $db, int $limit = 200, int $offset = 0, bool $owner=false,array $differences=[]): array {
+    // Keep the existing page size and offset. Do not let newer history crowd
+    // actionable rows off the first owner page. The automatic digest is unchanged.
+    $priority=$owner?"CASE
+        WHEN i.phase IN ('reserved','shipped','returning','partial-return') THEN 0
+        WHEN i.reason='historical_review' OR i.phase IN ('cancelled','sold') THEN 1
+        ELSE 0 END,":"";
+    $firstSeen=$owner?'i.first_seen AS firstSeen,':'';
+    $query=$db->prepare("SELECT i.platform,i.reference,$firstSeen
+        CASE WHEN i.platform='avito' AND i.item_key LIKE 'avito-listing:%' THEN substr(i.item_key,15) ELSE i.offer END AS offer,
+        i.qty,i.title,i.status,i.phase,i.reason,i.route,
+        i.legacy_applied_at AS legacyAppliedAt,i.changed_at AS changedAt,
+        CASE WHEN d.id IS NOT NULL THEN json_extract(d.data,'$.state') END AS stockState
+        ".order_inbox_review_source($owner)."
+        ORDER BY $priority i.changed_at DESC,i.platform,i.reference,i.item_key LIMIT :amount OFFSET :start");
+    if ($owner) $query->bindValue(':differences',json_encode($differences,JSON_THROW_ON_ERROR));
+    $query->bindValue(':amount',max(1,min(1000,$limit)),PDO::PARAM_INT);
+    $query->bindValue(':start',max(0,$offset),PDO::PARAM_INT);
+    $query->execute();
+    return $query->fetchAll(PDO::FETCH_ASSOC);
+}
+
+function order_inbox_init_gaps(PDO $db): void {
+    $db->exec("CREATE TABLE IF NOT EXISTS order_inbox_gaps (
+        platform TEXT NOT NULL, since_at INTEGER NOT NULL, until_at INTEGER NOT NULL,
+        covered_at INTEGER NOT NULL, slice_seconds INTEGER NOT NULL DEFAULT 21600,
+        next_try INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
+        notice_state TEXT NOT NULL DEFAULT 'pending', notice_after INTEGER NOT NULL DEFAULT 0,
+        notice_message_id INTEGER, PRIMARY KEY(platform,since_at)
+    ) WITHOUT ROWID");
+}
+
+function order_inbox_record_gaps(PDO $db, array $platforms, array $lastPoll, int $cutoff): array {
+    $record = null;
+    foreach ($platforms as $platform) {
+        $last = $lastPoll[$platform] ?? null;
+        if ($last === null || (int)$last <= 0 || (int)$last >= $cutoff) continue;
+        $record ??= $db->prepare('INSERT INTO order_inbox_gaps(platform,since_at,until_at,covered_at)
+            VALUES(?,?,?,?) ON CONFLICT(platform,since_at) DO UPDATE SET until_at=excluded.until_at
+            WHERE excluded.until_at > order_inbox_gaps.until_at');
+        $record->execute([$platform, (int)$last, $cutoff, (int)$last]);
+    }
+    $intervals = [];
+    foreach ($db->query('SELECT platform,since_at,until_at FROM order_inbox_gaps') as $gap) {
+        $intervals[$gap['platform']][] = [(int)$gap['since_at'], (int)$gap['until_at']];
+    }
+    return $intervals;
+}
+
+function order_inbox_in_gap(array $gaps, array $order): bool {
+    if (!$gaps) return false;
+    $at = order_inbox_timestamp((string)($order['created'] ?? ''));
+    foreach ($gaps as [$from, $to]) {
+        if ($at !== null && $at >= $from && $at < $to) return true;
+    }
+    return false;
+}
+
+function order_inbox_outage_step(PDO $db, array $platforms, array $managed, array $map, int $now, array $historicalOffers = []): void {
+    $due = $db->prepare('SELECT * FROM order_inbox_gaps WHERE covered_at < until_at AND next_try <= ?
+        ORDER BY next_try,since_at,platform');
+    $due->execute([$now]);
+    $gap = null;
+    while ($row = $due->fetch(PDO::FETCH_ASSOC)) {
+        if (in_array($row['platform'], $platforms, true)) {
+            $gap = $row;
+            break;
+        }
+    }
+    $due->closeCursor();
+    if ($gap === null) return;
+
+    $platform = $gap['platform'];
+    $start = (int)$gap['covered_at'];
+    $end = min((int)$gap['until_at'], $start + (int)$gap['slice_seconds']);
+    $progress = $db->prepare('UPDATE order_inbox_gaps SET covered_at=?,slice_seconds=?,next_try=?,last_error=?
+        WHERE platform=? AND since_at=?');
+    try {
+        $from = gmdate('Y-m-d\TH:i:s\Z', $start - 1);
+        $to = gmdate('Y-m-d\TH:i:s\Z', $end);
+        $orderList = $platform === 'ozon' ? ozon_postings($from, $to, 2, 6) : ym_orders($from, [], $to, 2, 6);
+        stock_transaction($db, static function () use ($db, $orderList, $platform, $managed, $map, $now, $start, $end, $gap, $progress, $historicalOffers): void {
+            foreach ($orderList as $order) {
+                $at = order_inbox_timestamp($order[$platform === 'ozon' ? 'created' : 'updated'] ?? '');
+                if ($at === null || $at < $start - 1 || $at > $end) {
+                    throw new UnexpectedValueException('Ответ вне заданного интервала или без даты.');
+                }
+                if ($at < $start || $at >= $end) continue;
+                $before = order_inbox_rows($db, $platform, $order['id']);
+                if (!$before && !$order['items']) $order['items'] = [['', 0, '']];
+                $incoming = array_diff_key(order_inbox_items($order), $before);
+                $phase = sync_order_state($platform, $order) ?? '';
+                $plan = order_inbox_plan([], $incoming, $platform, $order, $phase, $managed, $map, true, $now, false, true,
+                    $historicalOffers[$platform] ?? []);
+                order_inbox_write_rows($db, $plan['changed']);
+            }
+            $progress->execute([$end, 21600, $now + 240, '', $platform, (int)$gap['since_at']]);
+        });
+    } catch (OverflowException) {
+        $duration = $end - $start;
+        $slice = max(1, intdiv($duration, 2));
+        $progress->execute([$start, $slice, $now + ($duration > 1 ? 240 : 3600),
+            'Предел страниц. Интервал остаётся открытым.', $platform, (int)$gap['since_at']]);
+    } catch (Throwable $e) {
+        $progress->execute([$start, (int)$gap['slice_seconds'], $now + 900,
+            'Срез не подтверждён площадкой или SQLite.', $platform, (int)$gap['since_at']]);
+        logline('GAP '.strtoupper($platform).': не удалось дочитать интервал ('.get_class($e).').');
+    }
+}
+
+function order_inbox_alert_gap(PDO $db, array $config, int $now): void {
+    if (empty($config['tg_token']) || empty($config['tg_chat'])) return;
+    $query = $db->prepare("SELECT * FROM order_inbox_gaps WHERE notice_state='pending' AND notice_after <= ?
+        ORDER BY since_at,platform LIMIT 1");
+    $query->execute([$now]);
+    $gap = $query->fetch(PDO::FETCH_ASSOC);
+    $query->closeCursor();
+    if (!$gap) return;
+    $set = $db->prepare('UPDATE order_inbox_gaps SET notice_state=?,notice_after=?,notice_message_id=?
+        WHERE platform=? AND since_at=?');
+    $key = [$gap['platform'], (int)$gap['since_at']];
+    // Telegram has no caller-supplied idempotency key. A lost result is shown in the report.
+    $set->execute(['uncertain', 0, null, ...$key]);
+    $channel = $gap['platform'] === 'ozon' ? 'Ozon' : 'Маркет';
+    $message = "⚠️ Разрыв опроса $channel\n".date('d.m H:i', (int)$gap['since_at']).' — '
+        .date('d.m H:i', (int)$gap['until_at'])." МСК.\nПропущенные строки будут добавлены в отчёт для ручной сверки.";
+    try {
+        [$code, $reply] = http('POST', "https://api-telegram-org.invalid/bot{$config['tg_token']}/sendMessage", [],
+            ['chat_id' => $config['tg_chat'], 'text' => $message, 'disable_web_page_preview' => true], false, 6);
+    } catch (Throwable) {
+        return;
+    }
+    $id = $reply['result']['message_id'] ?? null;
+    if ($code === 200 && ($reply['ok'] ?? null) === true && is_int($id) && $id > 0) {
+        $set->execute(['sent', 0, $id, ...$key]);
+    } elseif ($code === 429 && ($reply['ok'] ?? null) === false && ($reply['error_code'] ?? null) === 429 &&
+        is_int($delay = $reply['parameters']['retry_after'] ?? null) && $delay > 0) {
+        $set->execute(['pending', time() + max(300, $delay), null, ...$key]);
+    } elseif (in_array($code, [400, 401, 403, 404], true) && ($reply['ok'] ?? null) === false &&
+        ($reply['error_code'] ?? null) === $code) {
+        $set->execute(['rejected', 0, null, ...$key]);
+    }
+}
+
+function order_inbox_digest(PDO $db): string {
+    $review = order_inbox_review_count($db);
+    $gaps = (int)$db->query("SELECT count(*) FROM order_inbox_gaps WHERE covered_at < until_at")->fetchColumn();
+    if (!$review && !$gaps) return '';
+    $message = "\n\n<b>Сверка заказов</b>";
+    if ($review) $message .= "\nСтрок для ручной сверки: $review.";
+    if ($gaps) $message .= "\nИнтервалов ещё не дочитано: $gaps.";
+    return $message."\nПодробности в локальном отчёте очереди.";
+}

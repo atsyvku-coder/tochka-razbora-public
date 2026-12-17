@@ -1,0 +1,249 @@
+<?php
+declare(strict_types=1);
+
+const STOCK_FIRST_NEW_ARTICLE = 60800;
+
+function stock_article_key(mixed $value): ?int {
+    return (is_int($value) || is_string($value)) && preg_match('/^[1-9][0-9]{4}$/D', (string)$value)
+        ? (int)$value : null;
+}
+
+function stock_article_add_history(PDO $db, iterable $articles, bool $warehouse): void {
+    $db->exec('CREATE TABLE IF NOT EXISTS stock_article_history (art INTEGER PRIMARY KEY, warehouse INTEGER NOT NULL)');
+    $save = $db->prepare('INSERT INTO stock_article_history(art,warehouse) VALUES(?,?)
+        ON CONFLICT(art) DO UPDATE SET warehouse=excluded.warehouse WHERE excluded.warehouse>stock_article_history.warehouse');
+    foreach ($articles as $value) {
+        $art = stock_article_key($value);
+        if ($art !== null) $save->execute([$art, (int)$warehouse]);
+    }
+}
+
+function stock_article_v2(): ?PDO {
+    $path = data_root().'/tochka-v2/data/store.sqlite';
+    if (!is_file($path)) {
+        if (is_dir(dirname($path))) throw new DomainException('Недоступен реестр артикулов v2.');
+        return null;
+    }
+    return new PDO('sqlite:'.$path, null, null, [
+        PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY,
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+}
+
+function stock_article_history(PDO $db, bool $persist = true): array {
+    $warehouseIds = $db->query("SELECT json_extract(data,'$.art') FROM docs WHERE collection='parts'")
+        ->fetchAll(PDO::FETCH_COLUMN);
+    if (warehouse_catalog_has_table($db, 'stock_sync')) {
+        $warehouseIds = [...$warehouseIds, ...$db->query('SELECT art FROM stock_sync')->fetchAll(PDO::FETCH_COLUMN)];
+    }
+    if (warehouse_catalog_has_table($db, 'stock_ai_intakes')) {
+        $history = $db->query("SELECT json_extract(part.value,'$.art') FROM stock_ai_intakes, json_each(result) part");
+        $warehouseIds = [...$warehouseIds, ...$history->fetchAll(PDO::FETCH_COLUMN)];
+    }
+    $root = data_root();
+    $market = [];
+    $v2 = stock_article_v2();
+    if ($v2) {
+        $v2->beginTransaction();
+        $skus = $v2->query('SELECT sku FROM products UNION SELECT sku FROM excluded_skus
+            UNION SELECT json_extract(payload,\'$.sku\') FROM batch_rows WHERE json_valid(payload)')->fetchAll(PDO::FETCH_COLUMN);
+        // The separate v2 allocator can still issue any number in its reserved range.
+        foreach ($v2->query('SELECT first_sku,last_sku FROM sku_range') as $range) {
+            $first = stock_article_key($range['first_sku']);
+            $last = stock_article_key($range['last_sku']);
+            if (!$first || !$last || $last < $first) throw new DomainException('Проверьте диапазон артикулов v2.');
+            $skus = [...$skus, ...range($first,$last)];
+        }
+        $v2->commit();
+        $market = $skus;
+    }
+    if (warehouse_catalog_has_table($db, 'warehouse_catalog')) {
+        $market = [...$market, ...$db->query('SELECT art FROM warehouse_catalog')->fetchAll(PDO::FETCH_COLUMN)];
+    }
+    $market = [...$market, ...$db->query("SELECT json_extract(data,'$.ozonArt') FROM docs
+        WHERE collection='parts' UNION SELECT json_extract(data,'$.art') FROM docs
+        WHERE collection IN ('stockOrders','stockReturns')")->fetchAll(PDO::FETCH_COLUMN),
+        ...$db->query("SELECT json_extract(sale.value,'$[4]') FROM docs, json_each(docs.data,'$.rows') sale
+        WHERE docs.collection='mpsales' AND sale.type='array'")->fetchAll(PDO::FETCH_COLUMN)];
+    foreach (['sync-data/map.json', 'sync-data/listing-bindings.json', 'site-data/import/data.json', 'observed-offers.json','sync-data/ozon_catalog.json'] as $relative) {
+        $path = $root . '/' . $relative;
+        if (!is_file($path)) continue;
+        $data = json_decode((string)file_get_contents($path), true, 64, JSON_THROW_ON_ERROR);
+        if (!is_array($data)) throw new RuntimeException('Некорректный каталог артикулов.');
+        $reserved = match ($relative) {
+            'sync-data/map.json' => [...array_keys($data), ...array_column($data, 'feed_id')],
+            'sync-data/listing-bindings.json' => array_keys($data),
+            'sync-data/ozon_catalog.json' => array_column($data,'o'),
+            'observed-offers.json' => array_keys($data['offers'] ?? []),
+            default => array_column($data['parts'] ?? throw new RuntimeException('Некорректный каталог артикулов.'), 'art'),
+        };
+        $market = [...$market, ...$reserved];
+    }
+    $feed = $root . '/sync-data/avito_src.xml';
+    if (is_file($feed)) {
+        $xml = file_get_contents($feed);
+        if ($xml === false || !str_contains($xml, '</Ads>')) throw new RuntimeException('Не удалось сверить фид Авито.');
+        preg_match_all('~<Id>\s*([0-9]+)\s*</Id>~', $xml, $ids);
+        $market = [...$market, ...$ids[1]];
+    }
+    $closedHistory = $root . '/sync-data/article-history.json';
+    if (is_file($closedHistory)) {
+        $data = json_decode((string)file_get_contents($closedHistory), true, 64, JSON_THROW_ON_ERROR);
+        if (!is_array($data) || !array_is_list($data)) throw new RuntimeException('Некорректный архив артикулов.');
+        $market = [...$market, ...$data];
+    }
+    if ($persist) {
+        stock_article_add_history($db, $warehouseIds, true);
+        stock_article_add_history($db, $market, false);
+    }
+    $history = warehouse_catalog_has_table($db,'stock_article_history')
+        ? $db->query('SELECT art, warehouse FROM stock_article_history')->fetchAll(PDO::FETCH_KEY_PAIR) : [];
+    if (!$persist) {
+        foreach ($market as $value) if (($number=stock_article_key($value))!==null) $history[$number] ??= 0;
+        foreach ($warehouseIds as $value) if (($number=stock_article_key($value))!==null) $history[$number] = 1;
+    }
+    $last = 60000;
+    foreach ($history as $art => $warehouse) if ($warehouse) $last = max($last, (int)$art);
+    return [$last, $history];
+}
+
+/** Checks only catalog and feed bindings. Batch size also fits Avito's documented limit. */
+function stock_article_platform_conflicts(array $candidates, ?array $config = null): array {
+    $path = data_root() . '/sync-data/config.json';
+    if ($config === null && !is_file($path)) return [];
+    $config ??= json_decode((string)file_get_contents($path), true, 64, JSON_THROW_ON_ERROR);
+    if (!is_array($config)) throw new RuntimeException('Недоступна конфигурация проверки артикулов.');
+    require_once DOCROOT . '/sync/lib.php';
+    $ids = array_map('strval', $candidates);
+    $occupied = [];
+    if (!empty($config['ozon_client'])) {
+        foreach (['ALL', 'ARCHIVED'] as $visibility) {
+            [$http, $reply] = ozon('/v3/product/list', [
+                'filter' => ['offer_id' => $ids, 'visibility' => $visibility], 'limit' => 1000,
+            ], $config, false, 8);
+            $items = $reply['result']['items'] ?? null;
+            if ($http !== 200 || !is_array($items) || !array_is_list($items) || count($items) > count($ids)
+                || (int)($reply['result']['total'] ?? count($items)) > count($items)) {
+                throw new DomainException('Не удалось сверить каталог Ozon. Артикулы не выданы.');
+            }
+            foreach ($items as $item) {
+                $id = $item['offer_id'] ?? null;
+                if ((!is_string($id) && !is_int($id)) || !in_array((string)$id,$ids,true)) {
+                    throw new DomainException('Не удалось сверить артикулы Ozon.');
+                }
+                $occupied[] = (string)$id;
+            }
+        }
+    }
+    if (!empty($config['ym_business'])) {
+        $route = '/v2/businesses/' . (int)$config['ym_business'] . '/offer-mappings';
+        // Exact IDs can return archived offers. Combining IDs with an archive filter is invalid.
+        [$http, $reply] = ym('POST', $route, ['offerIds' => $ids], $config, 8);
+        $entries = $reply['result']['offerMappings'] ?? null;
+        if ($http !== 200 || ($reply['status'] ?? '') !== 'OK' || !is_array($entries) || !array_is_list($entries)
+            || !empty($reply['result']['paging']['nextPageToken'])) {
+            throw new DomainException('Не удалось сверить каталог Маркета. Артикулы не выданы.');
+        }
+        foreach ($entries as $entry) {
+            $id = $entry['offer']['offerId'] ?? null;
+            if ((!is_string($id) && !is_int($id)) || !in_array((string)$id,$ids,true)) {
+                throw new DomainException('Не удалось сверить артикулы Маркета.');
+            }
+            $occupied[] = (string)$id;
+        }
+    }
+    if (!empty($config['avito_id'])) {
+        $occupied = [...$occupied, ...array_keys(avito_feed_bindings($ids))];
+    }
+    return array_values(array_intersect($ids, $occupied));
+}
+
+function stock_article_account_stamp(): string {
+    $file = data_root().'/sync-data/config.json';
+    if (!is_file($file)) return '';
+    return hash_file('sha256',$file) ?: throw new DomainException('Не удалось проверить подключённые кабинеты.');
+}
+
+/** Request-local only. Call before BEGIN IMMEDIATE and never accept this plan from a client. */
+function stock_article_preflight(PDO $db, int $count, array $manual = [], ?callable $check = null): array {
+    if ($count === 0 && !$manual) return [];
+    if ($count < 0) throw new InvalidArgumentException('Проверьте количество новых артикулов.');
+    $stamp = stock_article_account_stamp();
+    [, $occupied] = stock_article_history($db,false);
+    $check ??= 'stock_article_platform_conflicts';
+    foreach ($manual as $value) {
+        $art = stock_article_key($value);
+        if ($art === null || $art < STOCK_FIRST_NEW_ARTICLE) {
+            throw new DomainException('Новые артикулы начинаются с 60800. Для старого товара выберите прежнюю карточку.');
+        }
+        if (isset($occupied[$art])) throw new DomainException('Артикул ' . $art . ' уже используется или использовался раньше.');
+        $occupied[$art] = 1;
+    }
+    foreach (array_chunk($manual,50) as $requested) {
+        if ($check($requested)) throw new DomainException('Выбранный артикул уже встречался на площадке.');
+    }
+    $result = [];
+    $conflicts = [];
+    if (!$count) return compact('result','manual','conflicts','stamp');
+    $window = [];
+    for ($art = STOCK_FIRST_NEW_ARTICLE; $art <= 100000; $art++) {
+        if ($art < 100000 && !isset($occupied[$art])) $window[] = $art;
+        if (!$window || (count($window) < 50 && $art < 100000)) continue;
+        $blocked = $check($window);
+        $conflicts = [...$conflicts,...$blocked];
+        foreach (array_diff($window, $blocked) as $number) {
+            $result[] = (string)$number;
+            if (count($result) === $count) {
+                return compact('result','manual','conflicts','stamp');
+            }
+        }
+        $window = [];
+    }
+    throw new DomainException('Свободные пятизначные артикулы закончились.');
+}
+
+function stock_preflight_changes(PDO $db, array $changes): array {
+    $count = 0;
+    $manual = [];
+    foreach ($changes as $row) {
+        if ($row['collection'] !== 'parts' || $row['op'] !== 'set') continue;
+        $before = warehouse_catalog_document($db,'parts',$row['id']);
+        $art = (string)($row['data']['art'] ?? '');
+        if ($art==='') {
+            if (empty($before['art'])) $count++;
+        } elseif (empty($row['data']['splitFrom']) && $art !== (string)($before['art'] ?? '')) {
+            $manual[] = $art;
+        }
+    }
+    return stock_article_preflight($db,$count,$manual);
+}
+
+/** Local recheck and registration in the same write transaction as the new parts. */
+function stock_article_commit(PDO $db, array $ids, ?array $plan): void {
+    if (($plan['stamp'] ?? null) !== stock_article_account_stamp()) {
+        throw new DomainException('Проверка артикулов неактуальна. Повторите сохранение.');
+    }
+    [, $occupied] = stock_article_history($db);
+    foreach ($ids as $art) {
+        if (isset($occupied[$art])) throw new DomainException('Артикул '.$art.' уже занят. Повторите сохранение.');
+    }
+    stock_article_add_history($db,$plan['conflicts'],false);
+    stock_article_add_history($db,$ids,true);
+}
+
+function stock_allocate_articles(PDO $db, int $count, ?array $plan = null): array {
+    if ($count===0) return [];
+    if (!$plan || count($plan['result'])!==$count) throw new DomainException('Состав приёмки изменился. Повторите проверку артикулов.');
+    stock_article_commit($db,$plan['result'],$plan);
+    return $plan['result'];
+}
+
+function stock_claim_article(PDO $db, string $article, ?array $plan = null): void {
+    if (!in_array($article,$plan['manual'] ?? [],true)) throw new DomainException('Сначала проверьте выбранный артикул.');
+    stock_article_commit($db,[$article],$plan);
+}
+
+function stock_prepare_new_intake(array $part): array {
+    return array_replace($part,['hold'=>true,'locallyAssignedArticle'=>true]);
+}

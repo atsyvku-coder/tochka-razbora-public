@@ -1,0 +1,744 @@
+<?php
+declare(strict_types=1);
+
+// Read-only observations are kept apart from the dispatch journal. They never authorize a stock increase.
+require_once __DIR__.'/lib.php';
+require_once __DIR__.'/revision-channels.php';
+
+function stock_control_site_index(): array {
+    $file = data_root().'/site-data/shop.sqlite';
+    if (!is_file($file)) return [];
+    $site = new PDO('sqlite:'.$file, null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS=>PDO::SQLITE_OPEN_READONLY]);
+    $rows = $site->query('SELECT art,slug,qty,warehouse_managed FROM parts')->fetchAll(PDO::FETCH_ASSOC);
+    return array_column($rows,null,'art');
+}
+
+function stock_control_site_read(string $art,string $url): array {
+    [$code,,$html] = http('GET',$url,[],null,false,5);
+    // A login page, 404, a cached pre-deployment page or a different product is not proof of zero.
+    if ($code !== 200 || !is_string($html) ||
+        preg_match_all('~<article class="pp" data-viewed="([^"]+)" data-available="([0-9]+)"~',$html,$matches)!==1 ||
+        $matches[1][0] !== $art) throw new RuntimeException();
+    $qty=(int)$matches[2][0];
+    $buy=$qty>0 ? (str_contains(explode('</article>',$html,2)[0],'<button class="btn btn-pri big add" type="button" data-add="'.$art.'"')?true:null) : false;
+    return ['actual'=>$qty,'active'=>$qty>0,'cardStatus'=>'Опубликована','purchasable'=>$buy,
+        'availabilityReason'=>$buy?null:($qty?'Не найдена кнопка покупки.':'На витрине нет свободных единиц.')];
+}
+
+function stock_control_avito_read(string $id): array {
+    $qty = avito_available_stock($id,5,true);
+    if ($qty===null) throw new RuntimeException();
+    $result=['actual'=>$qty,'active'=>null];
+    try {
+        [$code,$owner]=avito('GET','/core/v1/accounts/self',null,5);
+        $account=(string)($owner['id']??'');
+        if ($code!==200 || !preg_match('~^[0-9]+$~D',$account) || (int)$account<1) return $result;
+        [$code,$card]=avito('GET',"/core/v1/accounts/$account/items/$id/",null,5);
+        if ($code!==200 || ($card['success']??true)!==true || !empty($card['error']) || !empty($card['errors']) ||
+            (string)($card['id']??'')!==$id) return $result;
+        $result['cardStatus']=match($card['status']??null) {
+            'active'=>'Активно','old'=>'Снято','removed'=>'Удалено','blocked'=>'Заблокировано',
+            'rejected'=>'Отклонено',default=>'Не подтверждён',
+        };
+        $result['purchasable']=match($card['status']??null) {
+            'active'=>$qty>0?null:false,'old','removed','blocked','rejected'=>false,default=>null,
+        };
+        $result['availabilityReason']=$result['purchasable']===false?
+            ($qty===0?'Нет свободных единиц.':'Объявление недоступно.'):
+            'Статус объявления не подтверждает возможность оформления заказа.';
+        $result['active']=match($card['status']??null) {
+            'active'=>true, 'old','removed'=>false, default=>null,
+        };
+    } catch (Throwable) { /* Quantity and listing status are separate facts. */ }
+    return $result;
+}
+
+function stock_control_ozon_cards(array $arts,array $config): array {
+    [$code,$data]=ozon('/v3/product/info/list',['offer_id'=>$arts],$config,false,4);
+    $rows=$data['items']??null;
+    if ($code!==200 || !is_array($data) || !revision_ozon_complete($data)) throw new RuntimeException();
+    $cards=[]; $seen=[];
+    foreach ($rows as $item) {
+        $a=$item['offer_id']??null;
+        if (!is_string($a) || !in_array($a,$arts,true)) throw new DomainException();
+        $pid=stock_control_product_id($item);
+        if ($pid==='' || array_key_exists($a,$cards)) { $cards[$a]=null; continue; }
+        if (isset($seen[$pid])) { $cards[$a]=$cards[$seen[$pid]]=null; continue; }
+        $seen[$pid]=$a; $cards[$a]=$item;
+    }
+    return $cards;
+}
+
+function stock_control_product_id(array $item): string {
+    $id=(string)($item['id']??$item['product_id']??'');
+    return preg_match('/^[1-9][0-9]*$/D',$id) && (string)($item['product_id']??$id)===$id?$id:'';
+}
+
+function stock_control_ozon_status(array $item,?int $qty): array {
+    $v=$item['visibility_details']??[];
+    $label=mb_strtolower(trim((string)($item['statuses']['status_name']??'')));
+    $s=$item['statuses']['status']??'';
+    $m=$item['statuses']['moderate_status']??'';
+    [$status,$buy,$why]=match(true) {
+        !empty($item['is_archived']) || !empty($item['is_autoarchived'])=>['В архиве',false,'Карточка находится в архиве.'],
+        $label==='не продаётся' || ($item['statuses']['is_created']??true)===false=>['Недоступна',false,'Ozon сообщает, что товар не продаётся.'],
+        in_array($m,['declined','rejected','blocked'],true) || in_array($s,['failed','blocked','banned'],true)
+            =>['Заблокирована',false,'Ozon отклонил или заблокировал карточку.'],
+        $label==='продаётся' && ($m!=='approved' || $s!=='price_sent')=>['Обновляется',null,'Проверяется обновление. Доступность прежней версии не подтверждена.'],
+        in_array($m,['pending','moderating','in_moderation'],true) || in_array($s,['moderating','moderation'],true)
+            =>['На модерации',false,'Проверка карточки ещё не завершена.'],
+        ($v['active_product']??null)===false || ($item['visible']??null)===false || in_array($s,['hidden','disabled','unavailable'],true)
+            =>['Скрыта',false,'Площадка сообщает о недоступности карточки.'],
+        ($v['has_price']??null)===false=>['Нет цены',false,'Нет действующей цены.'],
+        ($v['has_stock']??null)===false=>['Недоступна',false,'Ozon не показывает товар в наличии.'],
+        $m!=='approved' || $s!=='price_sent' || !empty($item['errors'])=>['Не подтверждён',null,'Нет однозначного статуса карточки Ozon.'],
+        $qty===0=>['Одобрена',null,'На этом складе нет свободных единиц. Другие способы покупки не проверены.'],
+        $qty>0 && in_array($label,['продаётся','продается'],true) && ($v['active_product']??true)===true && ($v['has_price']??null)===true && ($v['has_stock']??null)===true
+            =>['Активна',true,null],
+        default=>['Одобрена',null,'Ozon не подтвердил доступность для покупки.'],
+    };
+    return ['cardStatus'=>$status,'purchasable'=>$buy,'availabilityReason'=>$why,'active'=>$buy];
+}
+
+/** No cross-joining by order in the response. Missing rows, duplicates and partial pages are not zeroes. */
+function stock_control_ozon_batch(array $ids,array $config): array {
+    $arts=array_map('strval',array_keys($ids));
+    $cards=stock_control_ozon_cards($arts,$config);
+    $saved=jload('listing-bindings',[]);
+    $results=[]; $rows=[]; $other=[];
+    foreach ($ids as $a=>$id) {
+        $item=$cards[$a]??null;
+        if (!$item) continue;
+        $pid=stock_control_product_id($item);
+        $sku=(string)($item['sku']??'');
+        $binding=$saved[$a]??[];
+        if (($id!=='' && $pid!==$id) ||
+            (isset($binding['ozon_pid']) && (string)$binding['ozon_pid']!==$pid) ||
+            (isset($binding['ozon_sku']) && (string)$binding['ozon_sku']!==$sku) ||
+            (isset($binding['ozon_account']) && $binding['ozon_account']!==(string)($config['ozon_client']??'')) ||
+            (isset($item['seller_id']) && (string)$item['seller_id']!==(string)($config['ozon_client']??''))) {
+            $results[$a]=['conflict'=>true]; continue;
+        }
+        $results[$a]=['id'=>$pid,'url'=>preg_match('~^[1-9][0-9]*$~D',$sku)?'https://www-ozon-ru.invalid/product/'.$sku.'/':
+            'https://seller-ozon-ru.invalid/app/products/'.$pid.'/edit/general-info']+stock_control_ozon_status($item,null);
+    }
+    if (!$results || (int)($config['ozon_wh']??0)<1) return $results;
+    try {
+        [$code,$reply]=ozon('/v2/product/info/stocks-by-warehouse/fbs',['offer_id'=>$arts,'limit'=>1000],$config,false,4);
+        if ($code!==200 || !empty($reply['error']) || !empty($reply['errors']) || ($reply['success']??true)!==true ||
+            ($reply['has_next']??null)!==false || !is_array($reply['products']??null) || !array_is_list($reply['products'])) return $results;
+        foreach ($reply['products'] as $row) {
+            $a=$row['offer_id']??null;
+            if (!is_string($a) || !in_array($a,$arts,true)) return $results;
+            $warehouse=$row['warehouse_id']??null;
+            if ((!is_string($warehouse) && !is_int($warehouse)) || !preg_match('/^[1-9][0-9]*$/D',(string)$warehouse)) return $results;
+            if ((string)$warehouse===(string)$config['ozon_wh']) $rows[$a][]=$row;
+            elseif (($row['free_stock']??null)!==0 || ($row['reserved']??null)!==0) $other[$a]=true;
+        }
+    } catch (Throwable) { return $results; }
+    foreach ($rows as $a=>$items) {
+        if (count($items)!==1 || empty($results[$a]['id'])) continue;
+        $r=$items[0]; $qty=$r['free_stock']??null; $reserved=$r['reserved']??null;
+        if (!is_int($qty) || $qty<0 || !is_int($reserved) || $reserved<0 ||
+            (isset($r['product_id']) && (string)$r['product_id']!==$results[$a]['id']) ||
+            (isset($r['sku'],$cards[$a]['sku']) && (string)$r['sku']!==(string)$cards[$a]['sku'])) continue;
+        // free_stock already excludes the reserve. Neither value identifies an order or unit.
+        $results[$a]=['actual'=>$qty,'reserved'=>$reserved,'warehouseId'=>(string)$r['warehouse_id'],
+            'otherStock'=>isset($other[$a])]+
+            stock_control_ozon_status($cards[$a],$qty)+$results[$a];
+    }
+    return $results;
+}
+
+/** Legacy offers have no approval job. Never infer a product from the seller's number alone. */
+function stock_control_legacy_identity(PDO $db,string $art,int $qty,array $card,array $part): bool {
+    if (empty($part['ozon']) || !empty($part['revision_routes']) || !empty($part['sale_hold']) ||
+        publication_sale_quantity($part,'ozon',$qty,$art)!==$qty ||
+        !empty($card['is_archived']) || !empty($card['is_autoarchived']) || !empty($card['errors']) ||
+        ($card['statuses']['status']??'')!=='price_sent' || ($card['statuses']['moderate_status']??'')!=='approved' ||
+        ($card['visibility_details']['has_price']??null)!==true || ($card['visibility_details']['active_product']??true)===false ||
+        in_array(mb_strtolower(trim((string)($card['statuses']['status_name']??''))),['не продаётся','не продается'],true) ||
+        ($card['visible']??true)===false || ($card['statuses']['is_created']??true)===false ||
+        ($part['offer_ids']['ozon']??$art)!==$art) return false;
+    $free=0; $pn=null;
+    foreach (warehouse_catalog_article_rows($db,$art) as $row) {
+        $n=warehouse_catalog_available($row);
+        if (!$n) continue;
+        $number=revision_channel_title((string)($row['pnText']??''));
+        $title=(string)($card['name']??'');
+        if (mb_strlen($number)<4 || ($pn!==null && $pn!==$number) ||
+            !str_contains(' '.revision_channel_title($title).' ',' '.$number.' ') ||
+            !revision_channel_identity(['title'=>$row['tname']??'','pn'=>$number],$title) ||
+            !revision_channel_identity(['title'=>$part['name']??'','pn'=>$number],$title)) return false;
+        $pn=$number;
+        if (!empty($row['orderShipped']) || !empty($row['orderId'])) return false;
+        $free+=$n;
+    }
+    return $free===$qty;
+}
+
+// Runs after sale_admission_filter_writes. Its two DB-backed routes already perform their own
+// live identity checks. No flag supplied by an API caller or by map.json grants this exception.
+function stock_control_ozon_guard(array &$quantities,array $c,bool $journal,?array $permit,array &$pinned): array {
+    if (!$quantities) return [];
+    $db=sale_admission_reader();
+    $map=jload('map',[]); $links=jload('listing-bindings',[]);
+    $owners=stock_control_owners($map,$links)['ozon']??[];
+    $routes=[];
+    if ($db && warehouse_catalog_has_table($db,'revision_channel_routes')) {
+        $routes=$db->query("SELECT art,listing FROM revision_channel_routes WHERE channel='ozon'")->fetchAll(PDO::FETCH_KEY_PAIR);
+    }
+    require_once __DIR__.'/order-inbox.php';
+    $reviewHolds=$db?order_inbox_ozon_holds($db):[];
+    $grants=$db && $permit!==null?sale_admission_active_articles($db):[];
+    $blocked=[]; $check=[];
+    $deny=static function($a,string $why) use (&$quantities,&$blocked) {
+        unset($quantities[$a]);
+        $blocked[$a]='Ozon · '.$why;
+    };
+    foreach ($quantities as $a=>$qty) {
+        $part=$map[$a]??[];
+        $id=(string)($links[$a]['ozon_pid']??'');
+        if (!$db || !is_int($qty) || $qty<0 || (string)($c['ozon_client']??'')!==REVISION_OZON_SELLER ||
+            !preg_match('/^[1-9][0-9]*$/D',(string)($c['ozon_wh']??'')) ||
+            publication_stock_scope('ozon',$c)!==publication_stock_scope('ozon',cfg())) {
+            $deny($a,'Не подтверждён кабинет или склад.'); continue;
+        }
+        if ($qty>0 && isset($reviewHolds[$a])) {
+            $deny($a,'Сначала сверьте заказ и прежнее списание.'); continue;
+        }
+        if (isset($grants[$a])) continue;
+        if (!preg_match('/^[1-9][0-9]*$/D',$id) || (string)(int)$id!==$id ||
+            count($owners[$id]??[])!==1 || stock_control_identity_error('ozon',$id,$part,$links[$a]??[])) {
+            $deny($a,'Нужна однозначная привязка product ID.'); continue;
+        }
+        if (isset($routes[$a])) {
+            if ((string)$routes[$a]!==$id) $deny($a,'Изменился ID маршрута.');
+            elseif ($qty===0) $pinned[$a]=(int)$id;
+            continue;
+        }
+        if ($qty && (!$journal || empty($c['enabled']) || !empty($c['dry']) || isset($part['revision_routes']['ozon']))) {
+            $deny($a,'Нужна штатная очередь и проверка допуска.'); continue;
+        }
+        $check[$a]=$id;
+    }
+    foreach (array_chunk($check,STOCK_WRITE_LIMITS['ozon'],true) as $chunk) {
+        try {
+            $cards=stock_control_ozon_cards(array_map('strval',array_keys($chunk)),$c);
+            $state=jload('state',[]);
+            if ($map!==jload('map',[]) || $links!==jload('listing-bindings',[]) || $c!==cfg()) throw new RuntimeException();
+            foreach ($chunk as $a=>$id) {
+                $card=$cards[$a]??null;
+                $qty=$quantities[$a];
+                try {
+                    if (!$card || stock_control_product_id($card)!==$id ||
+                        (string)($map[$a]['offer_ids']['ozon']??$a)!==(string)$a) throw new DomainException();
+                    $proof=revision_ozon_proof($card,$c);
+                    if (isset($links[$a]['ozon_account']) || isset($links[$a]['ozon_sku'])) {
+                        revision_article_check((string)$a,'ozon',$proof,$map,$links);
+                    }
+                } catch (DomainException) {
+                    $deny($a,'Не подтверждено совпадение артикула и product ID.'); continue;
+                }
+                if ($qty>0 && (isset($state['stock_dispatch'][$a]['ozon']) ||
+                    in_array((string)$a,array_map('strval',array_column($state['stock_unresolved']??[],'art')),true) ||
+                    !stock_control_legacy_identity($db,(string)$a,$qty,$card,$map[$a]??[]))) {
+                    $deny($a,'Проверьте деталь, маркировку, допуск и свободное количество.'); continue;
+                }
+                $pinned[$a]=(int)$id;
+            }
+        } catch (Throwable) {
+            foreach ($chunk as $a=>$_) $deny($a,'Не удалось проверить карточку перед отправкой.');
+        }
+    }
+    return $blocked;
+}
+
+function stock_control_restock_allowed(array $part,array $state,string $art,int $qty,array $c): bool {
+    if (!stock_control_can_restock($part,$state,$art) || empty($c['enabled']) || !empty($c['dry'])) return false;
+    $reader=sale_admission_reader();
+    if (!$reader || isset(sale_admission_active_articles($reader)[$art])) return false;
+    // Discovery is not an authorization to enable a previously disabled sales channel.
+    if (empty($part['ozon'])) {
+        if (empty($c['ozon_client'])) return true;
+        try { return !isset(jload('listing-bindings')[$art]['ozon_pid']) && !stock_control_ozon_cards([$art],$c); }
+        catch (Throwable) { return false; }
+    }
+    $candidate=[$art=>$qty]; $ids=[];
+    return !stock_control_ozon_guard($candidate,$c,true,null,$ids) && isset($ids[$art]);
+}
+
+function stock_control_observe(string $art,string $ch,array $row,array $config,?array $batch=null): array {
+    $fact=['actual'=>null,'active'=>null,'confirmed'=>false,'error'=>null,
+        'cardStatus'=>null,'purchasable'=>null,'availabilityReason'=>'Нет подтверждения площадки.',
+        'checkSource'=>match($ch) {
+            'ozon'=>'Ozon API · карточка и склад FBS','avito'=>'Авито API · остаток и объявление',
+            'site'=>'Сайт · публичная страница',
+        }];
+    try {
+        $scope=$ch==='site' ? '' : publication_stock_scope($ch,$config);
+        if ($ch!=='site' && $scope!==publication_stock_scope($ch,cfg())) throw new DomainException();
+        $observed=match ($ch) {
+            'avito'=>stock_control_avito_read($row['id']),
+            'ozon'=>($batch??stock_control_ozon_batch([$art=>(string)$row['id']],$config))[$art]??[],
+            'site'=>stock_control_site_read($art,$row['url']),
+        };
+        if ($ch!=='site' && $scope!==publication_stock_scope($ch,cfg())) throw new DomainException();
+        if (!empty($observed['conflict'])) throw new DomainException();
+        $fact=$observed+$fact;
+        if ($fact['actual']===null) throw new RuntimeException();
+        if ($ch==='ozon') {
+            $fact['fbsVerified']=$row['id']!=='' && $row['id']===($fact['id']??null)
+                && ($fact['warehouseId']??null)===(string)($config['ozon_wh']??'');
+        }
+        if ($ch==='ozon' && $row['id']==='') {
+            $fact['error']='ID Ozon не подтверждён привязкой.';
+            $fact['purchasable']=null;
+        }
+        elseif ($ch==='avito' && $row['target']===0 && $fact['active']===null) $fact['error']='Статус объявления не подтверждён.';
+        elseif ($ch==='avito' && $row['target']===0 && $fact['active']) $fact['error']='Объявление ещё активно.';
+        elseif (!empty($fact['otherStock'])) $fact['error']='Есть другой склад или неоднозначный ответ Ozon.';
+        else $fact['confirmed']=true;
+    } catch (DomainException) {
+        $fact['bindingConflict']=true;
+        $fact['error']='Изменился ID карточки, кабинет или склад.';
+    } catch (Throwable) {
+        $fact['error']='Не удалось прочитать точный остаток.';
+    }
+    $fact['checkedAt']=time();
+    return $fact;
+}
+
+/** Never replay a positive amount when an unknown write might have been followed by a sale. */
+function stock_control_retry(array $record,array $fact,int $target): string {
+    if (!is_int($fact['actual']??null) || !empty($fact['otherStock'])) return 'wait';
+    if (array_key_exists('fbsVerified',$fact) && (!$fact['fbsVerified'] || !is_int($fact['reserved']??null))) return 'wait';
+    if ($fact['actual']===$target) return !empty($fact['confirmed']) ? 'done' : 'wait';
+    if ($target===0) return 'write';
+    // A positive retry could undo an intervening sale even if the previous read was higher.
+    if (($record['qty']??null)===$fact['actual'] && !empty($fact['confirmed']) && empty($fact['reserved'])) return 'previous';
+    return 'wait';
+}
+
+function stock_control_queue(PDO $db,array $st,int $now,array $previous=[]): array {
+    $waiting=[]; $messages=[]; $failed=0; $stuck=0;
+    $add=static function(string $key,int $due,bool $fault,string $reason) use (&$waiting,&$messages,&$failed,&$stuck,$previous,$now) {
+        $since=$previous[$key]??($due>0 && $due<$now?$due:$now);
+        $waiting[$key]=$since;
+        if ($fault) $failed++;
+        if ($since<=$now-1800) $stuck++;
+        if ($reason!=='' && count($messages)<4) $messages[]=$reason;
+    };
+    foreach ($st['stock_unresolved']??[] as $key=>$entry) {
+        $add('moved/'.$key,$entry['since']??0,true,$entry['art'].' · '.$entry['channel'].' · прежний ID или склад требует сверки');
+    }
+    $tasks=$st['pending_stocks']??[];
+    foreach ($st['stock_dispatch']??[] as $a=>$channels) foreach ($channels as $ch=>$r) $tasks[$a][$ch]=true;
+    foreach ($tasks as $a=>$channels) foreach ($channels as $ch=>$_) {
+        if (!in_array($ch,['ozon','avito'],true)) continue;
+        $record=$st['stock_dispatch'][$a][$ch]??[];
+        $reason=$st['stock_control_errors'][$a][$ch]??'';
+        $add("send/$a/$ch",$record['since']??0,$reason!=='',$reason!==''?"$a · $ch · $reason":'');
+    }
+    if (warehouse_catalog_has_table($db,'revision_channel_jobs')) {
+        foreach ($db->query("SELECT approval,art,channel,result,next_at FROM revision_channel_jobs WHERE next_at>=0 AND channel IN ('site','ozon','avito')") as $job) {
+            $r=json_decode($job['result'],true,32,JSON_THROW_ON_ERROR);
+            $fault=in_array($r['state']??'',['blocked','error','failed'],true);
+            $key=hash('sha256',json_encode([$job['approval'],$job['art'],$job['channel']]));
+            $add($key,(int)$job['next_at'],$fault,$job['art'].' · '.$job['channel'].' · '.($fault?'публикация заблокирована':'ожидает сверки'));
+        }
+    }
+    if (warehouse_catalog_has_table($db,'batches')) {
+        $sql="SELECT b.box,r.key,json_extract(r.value,'$.contentApproval.ozonQueue.status') AS phase,
+            json_extract(r.value,'$.contentApproval.ozonQueue.nextAt') AS due
+            FROM batches b,json_each(b.data,'$.rows') r WHERE json_extract(r.value,'$.contentApproval.ozonContent')=1
+            AND json_extract(r.value,'$.contentApproval.rev')=json_extract(r.value,'$.rev')
+            AND json_extract(r.value,'$.contentApproval.ozonQueue.status') IN ('new','retry','moderation','confirm_submission','awaiting_reconcile','rejected','error','blocked')";
+        foreach ($db->query($sql) as $job) {
+            $fault=in_array($job['phase'],['retry','rejected','error','blocked'],true);
+            $add('batch/'.$job['box'].'/'.$job['key'],(int)$job['due'],$fault,'Ozon · '.($fault?'ошибка партии':'обработка партии'));
+        }
+    }
+    foreach ($st['publication_errors']??[] as $kind=>$msg) $add('worker/'.$kind,0,true,$msg);
+    return [['pending'=>count($waiting),'failed'=>$failed,'stuck'=>$stuck,'oldestAt'=>$waiting?min($waiting):null,
+        'reason'=>implode(' · ',array_unique($messages))],$waiting];
+}
+
+function stock_control_id(string $ch,array $part,array $binding): string {
+    $id=$ch==='ozon'?($binding['ozon_pid']??null):($part['avito']??$binding['avito']??null);
+    return (string)($id??$part['sale_ids'][$ch]??$part['revision_routes'][$ch]['id']??'');
+}
+
+// Index all claims, including offers with no pending update and stale secondary links.
+function stock_control_owners(array $map,array $bindings): array {
+    $owners=[];
+    foreach ($map+$bindings as $a=>$_) foreach (['ozon','avito'] as $ch) {
+        $part=$map[$a]??[];
+        $ids=[$bindings[$a][$ch==='ozon'?'ozon_pid':'avito']??'',$part['sale_ids'][$ch]??'',
+            $part['revision_routes'][$ch]['id']??'', $ch==='avito'?($part['avito']??''):''];
+        foreach ($ids as $id) {
+            if ((string)$id==='' || (string)$id==='0') continue;
+            $owners[$ch][$id][(string)$a]=true;
+        }
+    }
+    return $owners;
+}
+
+function stock_control_identity_error(string $ch,string $id,array $part,array $binding): bool {
+    $ids=[$id,$part['sale_ids'][$ch]??'',$part['revision_routes'][$ch]['id']??'',
+        $binding[$ch==='ozon'?'ozon_pid':'avito']??''];
+    return count(array_unique(array_filter(array_map('strval',$ids),'strlen')))>1;
+}
+
+function stock_control_signature(string $ch,string $id,array $config,?string $rev,?int $target,string $url): string {
+    return hash('sha256',json_encode([$ch,$id,$rev,$target,$ch==='site'?$url:publication_stock_scope($ch,$config)],JSON_THROW_ON_ERROR));
+}
+
+// The legacy API already holds run.lock. Keep its writes in the same journal as cron.
+function stock_control_legacy_write(array &$state,array $map,string $art,string $ch,int $qty,array $config): string {
+    $part=$map[$art]??[];
+    $offer=$ch==='avito'?(string)($part['avito']??''):$art;
+    $bindings=jload('listing-bindings');
+    $id=stock_control_id($ch,$part,$bindings[$art]??[]);
+    $scope=publication_stock_scope($ch,$config);
+    $prior=$state['stock_dispatch'][$art][$ch]??null;
+    $owners=stock_control_owners($map,$bindings);
+    $state['pending_stocks'][$art][$ch]=true;
+    jsave('state',$state);
+    if ($prior || !in_array($ch,stock_targets($part,$config),true) ||
+        count($owners[$ch][$id]??[])>1 || stock_control_identity_error($ch,$id,$part,$bindings[$art]??[]) ||
+        ($qty>0 && (publication_managed($part,$ch) || !empty($part['revision_routes']) ||
+            ($state['qty'][$art]??null)!==$qty || empty($config['enabled']) || !empty($config['dry'])))) {
+        return 'Ожидает проверки штатным обменом.';
+    }
+    $entry=['id'=>$id,'offer'=>$offer,'qty'=>$qty,'scope'=>$scope,'revision'=>null,'at'=>time(),'since'=>time()];
+    $journal=static function(array $chunk) use (&$state,$art,$ch,$entry,$map,$bindings,$scope,$offer,$qty) {
+        if (($chunk[$offer]??null)!==$qty || $scope!==publication_stock_scope($ch,cfg()) ||
+            jload('map')!==$map || jload('listing-bindings')!==$bindings || sync_warehouse_managed($art)) {
+            throw new RuntimeException('Источник или привязка изменились.');
+        }
+        $state['stock_dispatch'][$art][$ch]=$entry;
+        jsave('state',$state);
+    };
+    $reply=write_stock_quantities($ch,[$offer=>$qty],$config,$journal);
+    if (($reply[$offer]??null)==='ok') {
+        $state['stock_last_sent'][$art][$ch]=$entry;
+        jsave('state',$state);
+        return 'Передано, ожидается фактическая проверка.';
+    }
+    if (str_starts_with($reply[$offer]??'','Ozon · ')) {
+        $state['stock_control_errors'][$art][$ch]=$reply[$offer];
+        jsave('state',$state);
+    }
+    return 'Не подтверждено. В очереди сверки.';
+}
+
+function stock_control_can_restock(array $part,array $state,string $art): bool {
+    if (!empty($part['revision_routes']) || !empty($state['stock_dispatch'][$art]) ||
+        !empty($state['pending_stocks'][$art])) return false;
+    foreach (['ozon','avito','site'] as $ch) if (publication_managed($part,$ch)) return false;
+    foreach ($state['stock_unresolved']??[] as $entry) if ((string)$entry['art']===$art) return false;
+    return true;
+}
+
+/** Priority first, oldest attempt within a class. A timed-out channel cannot spend another
+ * channel's window. Reserve a routine slot per channel even under sustained backlogs. */
+function stock_control_plan(array $jobs): array {
+    $classes=[]; $plan=[]; $routine=[];
+    foreach ($jobs as $job) $classes[$job[0]][$job[3]][]=$job;
+    ksort($classes);
+    foreach ($classes as $priority=>$channels) {
+        $turns=[];
+        foreach ($channels as $list) {
+            sort($list);
+            foreach (array_slice($list,0,20) as $i=>$entry) $turns[$i][]=$entry;
+        }
+        foreach ($turns as $i=>$turn) {
+            sort($turn);
+            foreach ($turn as $entry) {
+                if ($priority===5 && !$i) $routine[]=$entry;
+                else $plan[]=$entry;
+            }
+        }
+    }
+    // A long queue on one service must not exclude the first operation on a second one.
+    $all=array_merge($plan,$routine);
+    $first=[];
+    foreach ($all as $i=>$entry) $first[$entry[3]]??=$i;
+    $selected=array_fill_keys(array_values($first),true);
+    foreach ($routine as $i=>$_) $selected[count($plan)+$i]=true;
+    foreach ($all as $i=>$_) {
+        if (count($selected)>=20) break;
+        $selected[$i]=true;
+    }
+    return array_values(array_intersect_key($all,$selected));
+}
+
+function stock_control_read_plan(array $jobs,array $rows,array $config,float $until): array {
+    require_once __DIR__.'/batch-publish.php';
+    $parent=publication_worker_deadline();
+    $budget=['ozon'=>6.0,'avito'=>6.0,'site'=>6.0];
+    $batch=null; $facts=[]; $ids=[];
+    foreach ($jobs as [,,$a,$ch]) if ($ch==='ozon') $ids[$a]=(string)$rows[$a][$ch]['id'];
+    foreach ($jobs as [,,$a,$ch]) {
+        $start=microtime(true);
+        $end=min($parent??$until,$until,$start+$budget[$ch]);
+        $cached=$ch==='ozon' && $batch!==null;
+        if (!$cached && $end-$start<1) continue;
+        publication_worker_deadline($end);
+        try {
+            if ($ch==='ozon' && !$cached) {
+                $batch=[];
+                if (publication_stock_scope('ozon',$config)===publication_stock_scope('ozon',cfg())) {
+                    try { $batch=stock_control_ozon_batch($ids,$config); }
+                    catch (Throwable) { /* One failed batch never fans out into N retries. */ }
+                }
+            }
+            $facts[$a][$ch]=stock_control_observe($a,$ch,$rows[$a][$ch],$config,$batch);
+            $elapsed=microtime(true)-$start;
+            $budget[$ch]-=$elapsed;
+            if ($elapsed>=3.9 || $facts[$a][$ch]['actual']===null) {
+                $budget[$ch]=0;
+                // Stock may be known while the separate listing call spent the window.
+                // This flag is for the scheduler only, never a confirmation or a receipt.
+                if ($ch==='avito') $facts[$a][$ch]['stoppedWindow']=true;
+            }
+        } finally { publication_worker_deadline($parent); }
+    }
+    return $facts;
+}
+
+/** Never mix a new protective zero with slow readback of an old attempt in the same chunk. */
+function stock_control_rounds(array $jobs,array $map,array $qty,array $st): array {
+    $buckets=[]; $rounds=[];
+    foreach ($jobs as $ch=>$offers) foreach ($offers as $offer=>$arts) {
+        $a=$arts[0]; $part=$map[$a]??[];
+        $zero=(int)($qty[$a]??$part['qty']??0)===0 ||
+            (isset($part['sale'][$ch]) && $part['sale'][$ch]==='blocked');
+        $pending=$st['stock_dispatch'][$a][$ch]??null;
+        $rank=match(true) {
+            $zero && ($pending['qty']??1)>0=>0,
+            $zero=>1,
+            isset($st['stock_decreases'][$a])=>2,
+            $pending!==null=>3,
+            default=>4,
+        };
+        $buckets[$rank][$ch][$offer]=$arts;
+    }
+    ksort($buckets);
+    foreach ($buckets as $targets) {
+        $wave=[];
+        foreach (STOCK_WRITE_LIMITS as $ch=>$limit) {
+            foreach (array_chunk($targets[$ch]??[],$limit,true) as $i=>$chunk) $wave[$i][$ch]=$chunk;
+        }
+        foreach ($wave as $round) $rounds[]=$round;
+    }
+    return $rounds;
+}
+
+// One whitelist for both the current observation and reuse of the previous snapshot.
+// A dispatch receipt is deliberately not a member of this set.
+const STOCK_CONTROL_READING_FIELDS = ['actual','active','checkedAt','confirmed','cardStatus','availabilityReason',
+    'purchasable','checkSource','error','url','id','reserved','warehouseId','fbsVerified','stale','lastFbsAt'];
+
+function stock_control_copy_reading(array &$out,array $reading): void {
+    foreach (STOCK_CONTROL_READING_FIELDS as $k) {
+        if (array_key_exists($k,$reading)) $out[$k]=$reading[$k];
+    }
+}
+
+// Round-robin reads for older offers. Changed items and post-write checks take precedence.
+// Keep the read budget independent of protective writes, and reserve slots for routine reads.
+function stock_control_refresh(PDO $db,array $st,array $config,array $map,float $until,array $fresh=[]): array {
+    $now=time();
+    $previous=jload('stock-control');
+    $fbsWrites=stock_control_fbs_writes($st);
+    $inputs=stock_control_inputs();
+    $bindings=stock_listing_bindings_read();
+    $sites=stock_control_site_index();
+    $all=$map+$sites+$bindings+($st['pending_stocks']??[]);
+    [$revisions,$local]=warehouse_catalog_stock_snapshot($db,array_keys($all),false,true);
+    $grants=sale_admission_active_articles($db);
+    $rows=$keys=$due=$jobs=$facts=$reasons=$attempts=[];
+    $priorSince=$previous['since']??[];
+    $owners=stock_control_owners($map,$bindings);
+    foreach ($all as $a=>$_) {
+        $art=(string)$a;
+        $part=$map[$a]??[];
+        $binding=$bindings[$a]??[];
+        $rev=$revisions[$a]??null;
+        $legacy=$st['qty'][$a]??$part['qty']??null;
+        $intended=$rev!==null ? ($local[$a]??0) : (is_int($legacy)?min($legacy,$local[$a]??$legacy):null);
+        $targets=stock_targets($part,$config);
+        foreach (['ozon','avito','site'] as $ch) {
+            $reason=null;
+            $route=$part['revision_routes'][$ch]??null;
+            $source=$route?'ERP · допущенные QR':($rev!==null?'ERP · склад':'Унаследованный счётчик');
+            if ($ch==='site') {
+                $site=$sites[$a]??null;
+                if (!$site && !$route) continue;
+                $id=$art;
+                $url=$site?'https://shop.invalid'.part_url($site):'';
+                $pool=$route?revision_channel_pool($db,$art,'site'):null;
+                $target=$route?($pool===null?null:count($pool)):($rev!==null?($local[$a]??0):($st['qty'][$a]??$site['qty']??null));
+                if (!$route && $rev===null) $source=isset($st['qty'][$a])?'Сайт · внутренний обмен':'Сайт · импорт каталога';
+                if (!$site) $reason='Каталог витрины не подтверждён.';
+                elseif ($target===null) $reason='Маршрут витрины не подтверждён.';
+                elseif (!empty($site['warehouse_managed'])) $target=min((int)$site['qty'],$target);
+            } else {
+                $id=stock_control_id($ch,$part,$binding);
+                $managed=in_array($ch,$targets,true);
+                if (!$managed && $id==='' && !$route && !isset($st['pending_stocks'][$a][$ch])) continue;
+                $url=!preg_match('~^[0-9]+$~D',$id)?'':($ch==='ozon'?'https://seller-ozon-ru.invalid/app/products/'.$id.'/edit/general-info':'https://www-avito-ru.invalid/'.$id);
+                $target=$managed && is_int($intended)?publication_sale_quantity($part,$ch,$intended,$art):null;
+                if (!$managed) { $reason='Управление остатком не установлено.'; $source='Источник не подтверждён'; }
+                elseif ($target===null) $reason='Передача ограничена до сверки.';
+                elseif ($target===0 && $intended>0) $reason='Защитный ноль. Проверьте допуск и привязку.';
+                if (isset($grants[$a])) {
+                    $target=null; $source='Отдельный допуск'; $reason='Проверить условия отдельного допуска.';
+                }
+                if ($rev===null && isset($local[$a]) && $local[$a]!==$legacy) $source.=' · расходится со складом';
+                if (count($owners[$ch][$id]??[])>1 || stock_control_identity_error($ch,$id,$part,$binding)) {
+                    $reason='Неоднозначная связь с карточкой.'; $url='';
+                }
+            }
+            $key=stock_control_signature($ch,$id,$config,$rev,$target,$url);
+            $keys[$a][$ch]=$key;
+            $prior=$previous['keys'][$a][$ch]??null;
+            $last=($prior===$key)?($previous['public']['articles'][$a][$ch]??[]):[];
+            $send=$st['stock_last_sent'][$a][$ch]??[];
+            if ($ch==='site' || ($send['scope']??null)!==publication_stock_scope($ch,$config) || ($send['id']??'')!==$id) $send=[];
+            $out=['id'=>$id?:null,'url'=>$url?:null,'source'=>$source,'target'=>$target,
+                'sent'=>$send['qty']??null,'sentAt'=>$send['at']??null,'actual'=>null,'active'=>null,
+                'cardStatus'=>null,'availabilityReason'=>null,'purchasable'=>null,'checkSource'=>null,
+                'checkedAt'=>null,'confirmed'=>false,'error'=>$reason];
+            if ($ch==='ozon') {
+                $out+=['reserved'=>null,'warehouseId'=>null,'fbsVerified'=>false];
+                if (($fbsWrites[$a]??null)!==($previous['fbsWrites'][$a]??null)) $last=[];
+                if ($last && (($last['actual']??null)!==null || !empty($last['confirmed']))) {
+                    if (!stock_control_fbs_complete($last,$now) || $id!==$last['id'] ||
+                        $last['warehouseId']!==(string)($config['ozon_wh']??'')) $last=[];
+                    elseif (!stock_control_fbs_valid($last,$now)) stock_control_forget_fbs($last,$now);
+                }
+            }
+            $newSend=($send['at']??null)!==($last['sentAt']??null) || ($send['qty']??null)!==($last['sent']??null);
+            $dispatch=$st['stock_dispatch'][$a][$ch]??null;
+            $dispatched=$dispatch!==null;
+            if ($dispatched && $ch!=='site' && ($dispatch['scope']??null)===publication_stock_scope($ch,$config)
+                && ($dispatch['id']??null)===$id && isset($dispatch['at'],$dispatch['qty']) &&
+                (($send['at']??null)!==$dispatch['at'] || ($send['qty']??null)!==$dispatch['qty'])) {
+                $out['attemptAt']=$dispatch['at']; $out['attemptQty']=$dispatch['qty'];
+            }
+            $blocked=$st['stock_control_errors'][$a][$ch]??null;
+            if (($url!=='' || ($ch==='ozon' && $id==='')) && !$newSend && !$dispatched && $last &&
+                !($ch==='ozon' && isset($st['pending_stocks'][$a][$ch]))) {
+                stock_control_copy_reading($out,$last);
+                if ($reason!==null) $out['error']=$reason;
+            }
+            $rows[$a][$ch]=$out;
+            if ($url==='' && !($ch==='ozon' && $id==='' && $managed)) continue;
+            $age=$last['checkedAt']??0;
+            $attempted=$previous['attempts'][$a][$ch]??0;
+            if ($attempted && ($dispatched || !$age)) $attempts[$a][$ch]=$attempted;
+            $pending=$dispatched || isset($st['pending_stocks'][$a][$ch]);
+            $changed=$prior!==null && $prior!==$key;
+            $oldRank=$changed?null:($previous['due'][$a][$ch]??null);
+            $sold=isset($st['stock_decreases'][$a]) && $st['stock_decreases'][$a]>$age;
+            $rank=match(true) {
+                $target===0 && ($pending || $changed || $newSend || ($route && !$age))=>0,
+                $sold=>1, $newSend || $pending=>2, $changed=>3, !$age && $route=>4,
+                default=>5,
+            };
+            $rank=min($rank,$oldRank??5);
+            $fact=$fresh[$a][$ch]??null;
+            if ($fact && ($fact['readingRevision']??null)===$rev && ($fact['readingId']??null)===($out['id']??'') &&
+                ($ch!=='ozon' || ($fact['readingScope']??null)===publication_stock_scope('ozon',$config))) {
+                $facts[$a][$ch]=$fact;
+            } elseif ($rank<5 || $age<$now-($out['error']?900:3600)) {
+                if ($rank<5) $due[$a][$ch]=$rank;
+                $jobs[]=[$rank,max($age,$attempted),$art,$ch];
+            }
+            if ($reason || $blocked || $dispatched) $reasons[$a][$ch]=$reason??$blocked??'Передача ожидает сверки.';
+        }
+    }
+    $plan=stock_control_plan($jobs);
+    // Keep the selected slots, fresh zeros and timeout limits. Two failing IDs must
+    // not alternate at the front forever. Preserve the order of deferred reads, even
+    // when several attempts share a timestamp. A new target or binding starts fresh.
+    $retry=$interrupted=[];
+    foreach ($plan as $i=>$entry) {
+        [,,$a,$ch]=$entry;
+        if ($ch==='avito' && ($previous['interrupted'][$a]??null)===$keys[$a][$ch]) {
+            $retry[$a]=$entry;
+            unset($plan[$i]);
+        }
+    }
+    foreach ($previous['interrupted']??[] as $a=>$key) {
+        if (!isset($retry[$a])) continue;
+        $plan[]=$retry[$a];
+        $interrupted[$a]=$key;
+    }
+    unset($jobs,$previous,$all,$owners);
+    $read=stock_control_read_plan($plan,$rows,$config,$until);
+    $stopped=false;
+    foreach ($read as $a=>$channels) {
+        if (!isset($channels['avito'])) continue;
+        unset($interrupted[$a]);
+        if (!empty($channels['avito']['stoppedWindow'])) {
+            $interrupted[$a]=$keys[$a]['avito'];
+            $stopped=true;
+        }
+    }
+    // A window spent only on healthy neighbours must not defer zeros again.
+    if (!$stopped) $interrupted=[];
+    foreach ($read as $a=>$channels) foreach ($channels as $ch=>$fact) $facts[$a][$ch]=$fact;
+    foreach ($facts as $art=>$channels) foreach ($channels as $ch=>$fact) {
+        unset($due[$art][$ch]);
+        $attempts[$art][$ch]=$fact['checkedAt']??$now;
+        if (empty($due[$art])) unset($due[$art]);
+        $r=&$rows[$art][$ch];
+        if ($ch==='ozon') {
+            $priorTime=stock_control_last_fbs_at($r,$now);
+            unset($r['stale'],$r['lastFbsAt']);
+            $r['reserved']=$r['warehouseId']=null;
+            $r['fbsVerified']=false;
+            if ($priorTime!==null && $fact['actual']===null && empty($fact['bindingConflict'])) {
+                $r['lastFbsAt']=$priorTime;
+            }
+        }
+        stock_control_copy_reading($r,$fact);
+        $r['error']??=$reasons[$art][$ch]??null;
+        unset($r);
+    }
+    $latest=warehouse_catalog_sync_revisions($db);
+    foreach ($rows as $a=>&$channels) {
+        foreach ($channels as $ch=>&$r) {
+            if (($latest[$a]??null)!==($revisions[$a]??null)) {
+                $r['confirmed']=false; $r['purchasable']=null; $r['error']='Склад изменился во время проверки.'; $r['target']=null;
+            } elseif (isset($st['pending_stocks'][$a][$ch])) {
+                $r['error']??=$st['stock_control_errors'][$a][$ch]??'Ожидает сверки после передачи.';
+            }
+            if ($ch==='ozon' && ($r['actual']!==null || $r['confirmed'])) {
+                $id=stock_control_id($ch,$map[$a]??[],$bindings[$a]??[]);
+                if (($latest[$a]??null)!==($revisions[$a]??null) || $id==='' || $id!==$r['id'] ||
+                    count($owners[$ch][$id]??[])>1 || stock_control_identity_error($ch,$id,$map[$a]??[],$bindings[$a]??[]) ||
+                    $r['warehouseId']!==(string)($config['ozon_wh']??'')) {
+                    stock_control_forget_fbs($r);
+                } elseif (!stock_control_fbs_valid($r,time())) stock_control_forget_fbs($r,time());
+            }
+            if ($r['error']!==null) {
+                $r['confirmed']=false;
+                if ($r['purchasable']===true) $r['purchasable']=null;
+            }
+        }
+        unset($r);
+    }
+    unset($channels);
+    [$queue,$since]=stock_control_queue($db,$st,$now,$priorSince);
+    $public=['articles'=>$rows,'checkedAt'=>time(),'queue'=>$queue];
+    if ($inputs!==stock_control_inputs() || $map!==jload('map') || $config!==cfg()) {
+        throw new RuntimeException('Изменились параметры сверки.');
+    }
+    jsave('stock-control',compact('public','keys','due','attempts','since','revisions','inputs','interrupted','fbsWrites'));
+    return $queue;
+}

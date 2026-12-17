@@ -1,0 +1,268 @@
+<?php
+declare(strict_types=1);
+
+function warehouse_catalog_reader(): ?PDO {
+    $path = data_root() . '/stock-data/stock.sqlite';
+    if (!is_file($path)) return null;
+    $db = new PDO('sqlite:' . $path, null, null, [
+        PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY,
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $db->exec('PRAGMA busy_timeout=2000');
+    return $db;
+}
+
+function warehouse_catalog_revision(?PDO $db): string {
+    if (!$db || !$db->query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='warehouse_catalog_revision'")->fetchColumn()) return '';
+    return (string)$db->query('SELECT revision FROM warehouse_catalog_revision WHERE id=1')->fetchColumn();
+}
+
+function warehouse_catalog_schema(PDO $db): void {
+    $db->exec("CREATE TABLE IF NOT EXISTS warehouse_catalog (
+        part_id TEXT PRIMARY KEY, art TEXT NOT NULL UNIQUE, settings TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS warehouse_catalog_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL);
+    INSERT OR IGNORE INTO warehouse_catalog_revision VALUES(1, lower(hex(randomblob(16))));");
+    foreach (['INSERT' => 'NEW', 'UPDATE' => 'NEW', 'DELETE' => 'OLD'] as $action => $row) {
+        $db->exec("CREATE TRIGGER IF NOT EXISTS warehouse_catalog_docs_$action AFTER $action ON docs
+            WHEN $row.collection IN ('pns','models') OR ($row.collection='parts' AND
+                EXISTS(SELECT 1 FROM warehouse_catalog WHERE part_id=$row.id))
+            BEGIN UPDATE warehouse_catalog_revision SET revision=lower(hex(randomblob(16))) WHERE id=1; END");
+    }
+}
+
+function warehouse_catalog_mark(PDO $db): void {
+    $db->exec('UPDATE warehouse_catalog_revision SET revision=lower(hex(randomblob(16))) WHERE id=1');
+}
+
+function warehouse_catalog_photo_path(string $id, string $digest): string {
+    return data_root() . '/stock-data/photos/items/' . $id . '/' . $digest . '.jpg';
+}
+
+// Only product images deliberately included in an export are copied to this directory.
+// The content-addressed URL remains valid when a listing or its original photo changes.
+function warehouse_catalog_exchange_photo(array $segments): void {
+    if (count($segments)!==2 || !preg_match('/^[a-f0-9]{64}\.(jpg|png|webp)$/D',$segments[1],$m)) {
+        http_response_code(404); return;
+    }
+    $stream=@fopen(data_root().'/stock-data/revision-exchange/photos/'.$segments[1],'rb');
+    if (!$stream) { http_response_code(404); return; }
+    try {
+        header('Content-Type: '.['jpg'=>'image/jpeg','png'=>'image/png','webp'=>'image/webp'][$m[1]]);
+        header('Content-Length: '.fstat($stream)['size']);
+        header('X-Content-Type-Options: nosniff');
+        header('Cache-Control: public, max-age=31536000, immutable');
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET')!=='HEAD') fpassthru($stream);
+    } finally { fclose($stream); }
+}
+
+function warehouse_catalog_image_id($value): bool {
+    return is_string($value) && preg_match('~^[a-f0-9]{64}$~D', $value) === 1;
+}
+
+function warehouse_catalog_available(array $doc): int {
+    if (!empty($doc['intakeReceipt'])) {
+        $approval = $doc['intakeSaleApproval'] ?? [];
+        if (empty($doc['placeId']) || $doc['placeId'] !== ($approval['placeId'] ?? null)
+            || ($doc['condition'] ?? '') !== ($approval['condition'] ?? null)
+            || empty($doc['intakeIdentityReviewed']) || !empty($doc['orderShipped'])) return 0;
+    }
+    return in_array($doc['status'] ?? '', ['stock','listed'], true) && empty($doc['hold'])
+        ? warehouse_catalog_units($doc) : 0;
+}
+
+function warehouse_catalog_units(array $doc): int {
+    $quantity = $doc['qty'] ?? '';
+    return $quantity === '' ? 1 : max(0, min(999999, (int)$quantity));
+}
+
+function warehouse_catalog_article_rows(PDO $db, string $article): array {
+    $query = $db->prepare("SELECT id, data FROM docs WHERE collection='parts'
+        AND CAST(json_extract(data,'$.art') AS TEXT)=? ORDER BY id");
+    $query->execute([$article]);
+    $parts = [];
+    foreach ($query->fetchAll() as $row) {
+        $parts[$row['id']] = json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+    }
+    return $parts;
+}
+
+function warehouse_catalog_article_quantity(PDO $db, string $article): int {
+    return array_sum(array_map('warehouse_catalog_available', warehouse_catalog_article_rows($db, $article)));
+}
+
+function warehouse_catalog_article_quantities(PDO $db, array $articles, bool $skipUnreadable = false, bool $includeMissing = true): array {
+    $requested = array_fill_keys($articles,0);
+    if (!$requested) return [];
+    $quantities = $includeMissing ? $requested : [];
+
+    // SQLite 3.26 can scan the entire collection for each individual article lookup.
+    $rows = $db->query("SELECT CASE WHEN json_valid(data) THEN CAST(json_extract(data,'$.art') AS TEXT) END AS art,
+        data, json_valid(data) AS valid FROM docs WHERE collection='parts'");
+    while ($row = $rows->fetch()) {
+        if (!$row['valid']) {
+            if (!$skipUnreadable) throw new UnexpectedValueException('Malformed JSON in a stock row without an identifiable article.');
+            continue;
+        }
+        $art = $row['art'];
+        if ($art === null || !isset($requested[$art])) continue;
+        try {
+            $doc = json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+        } catch (JsonException $error) {
+            if (!$skipUnreadable) throw $error;
+            error_log('warehouse stock: ' . $error->getMessage());
+            unset($quantities[$art],$requested[$art]);
+            continue;
+        }
+        $quantities[$art] = ($quantities[$art] ?? 0) + warehouse_catalog_available($doc);
+    }
+    return $quantities;
+}
+
+function warehouse_catalog_has_table(PDO $db, string $table): bool {
+    $query = $db->prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+    $query->execute([$table]);
+    return (bool)$query->fetchColumn();
+}
+
+function warehouse_catalog_sync_revisions(PDO $db): array {
+    if (!warehouse_catalog_has_table($db, 'stock_sync')) return [];
+    return $db->query('SELECT art, revision FROM stock_sync ORDER BY art')->fetchAll(PDO::FETCH_KEY_PAIR);
+}
+
+function warehouse_catalog_stock_snapshot(PDO $db, ?array $articles = null, bool $skipUnreadable = false, bool $includeUnmanaged = false): array {
+    $db->beginTransaction();
+    try {
+        $revisions = warehouse_catalog_sync_revisions($db);
+        if ($articles !== null) $revisions = array_intersect_key($revisions, array_fill_keys($articles, true));
+        $quantities = $includeUnmanaged && $articles !== null
+            ? warehouse_catalog_article_quantities($db,$articles,$skipUnreadable,false)
+            : warehouse_catalog_article_quantities($db,array_keys($revisions),$skipUnreadable);
+        $db->commit();
+        return [$revisions, $quantities];
+    } catch (Throwable $error) {
+        $db->rollBack();
+        throw $error;
+    }
+}
+
+function warehouse_catalog_document(PDO $db, string $collection, string $id): array {
+    if ($id === '') return [];
+    $query = $db->prepare('SELECT data FROM docs WHERE collection=? AND id=?');
+    $query->execute([$collection, $id]);
+    $raw = $query->fetchColumn();
+    return $raw === false ? [] : json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+}
+
+function warehouse_catalog_existing(PDO $db, string $id): ?array {
+    if (warehouse_catalog_revision($db) === '') return null;
+    $query = $db->prepare('SELECT art,settings FROM warehouse_catalog WHERE part_id=?');
+    $query->execute([$id]);
+    $row = $query->fetch();
+    return $row ? ['art' => $row['art']] + json_decode($row['settings'], true, 64, JSON_THROW_ON_ERROR) : null;
+}
+
+function warehouse_catalog_strings(array $values): array {
+    return array_values(array_unique(array_filter(array_map(
+        static fn($value) => is_string($value) ? trim($value) : '', $values),
+        static fn($value) => $value !== '')));
+}
+
+function warehouse_catalog_name(array $part, array $pn, ?array $base): string {
+    foreach ([$part['tname'] ?? '', $base['name'] ?? '', $part['category'] ?? '', $pn['category'] ?? ''] as $name) {
+        if (($name = trim((string)$name)) !== '') return $name;
+    }
+    return '';
+}
+
+function warehouse_catalog_entry(PDO $db, string $id, array $setting, array $part, ?array $base, array $types): ?array {
+    if (!$setting['ever_public']) return null;
+    $art = $setting['art'];
+    $current = (string)($part['art'] ?? '') === $art;
+    if (!$current) $part = [];
+    $visible = $setting['visible'] && $current;
+    $pn = warehouse_catalog_document($db, 'pns', (string)($part['pnId'] ?? ''));
+    $numbers = warehouse_catalog_strings(array_merge([$pn['pn'] ?? $part['pnText'] ?? ''], (array)($pn['alts'] ?? [])));
+    $modelNames = [];
+    foreach ((array)($pn['models'] ?? []) as $modelId) {
+        $model = warehouse_catalog_document($db, 'models', (string)$modelId);
+        $modelNames[] = $model['name'] ?? '';
+    }
+    $photos = [];
+    if ($visible) {
+        foreach ($setting['images'] ?? [] as $image) {
+            if (warehouse_catalog_image_id($image) && is_file(warehouse_catalog_photo_path($id, $image))) {
+                $photos[] = '/catalog-photo/' . $art . '/' . $image . '.jpg';
+            }
+        }
+        foreach ($setting['publicPhotos'] ?? [] as $url) {
+            if (is_string($url) && preg_match('~^https://shop.invalid(/part-image/[a-f0-9]{64}\.(?:jpg|png|webp))$~D',$url,$match)) {
+                $photos[]=$match[1];
+            }
+        }
+    }
+    $photos = array_slice(warehouse_catalog_strings(array_merge($photos, $base['photos'] ?? [])), 0, 10);
+    $qty = $visible && $photos ? warehouse_catalog_article_quantity($db, $art) : 0;
+    $name = !empty($setting['publicPhotos']) ? $setting['name'] : (warehouse_catalog_name($part, $pn, $base) ?: $setting['name']);
+    return [
+        'art' => $art, 'name' => $name, 'slug' => $setting['slug'],
+        'type' => $types[$setting['type_slug']] ?? $setting['type_slug'], 'type_slug' => $setting['type_slug'],
+        'price' => $setting['price'], 'price_avito' => (int)($part['price'] ?? $base['price_avito'] ?? 0),
+        'pns' => warehouse_catalog_strings(array_merge($pn || $numbers ? $numbers : ($base['pns'] ?? []), $setting['pns'] ?? [])),
+        'models' => warehouse_catalog_strings(array_merge($pn ? $modelNames : ($base['models'] ?? []),$setting['models']??[])),
+        'seo' => $setting['seo'] ?? [],
+        'cond' => trim((string)($part['condition'] ?? '')) ?: ($base['cond'] ?? ''),
+        'donor' => $base['donor'] ?? '', 'descr' => $setting['description'], 'photos' => $photos,
+        'qty' => $qty, 'warehouse_managed' => 1,
+    ];
+}
+
+function warehouse_catalog_merge(PDO $db, array $catalog): array {
+    $types = [];
+    foreach ($catalog['types'] as [$name, $slug]) $types[$slug] = $name;
+    $parts = [];
+    foreach ($catalog['parts'] as $part) $parts[(string)$part['art']] = $part;
+    $rows = $db->query("SELECT w.part_id,w.art,w.settings,d.data FROM warehouse_catalog w
+        LEFT JOIN docs d ON d.collection='parts' AND d.id=w.part_id ORDER BY w.art")->fetchAll();
+    foreach ($rows as $row) {
+        $art = (string)$row['art'];
+        $setting = ['art' => $art] + json_decode($row['settings'], true, 64, JSON_THROW_ON_ERROR);
+        $part = $row['data'] === null ? [] : json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+        $entry = warehouse_catalog_entry($db, $row['part_id'], $setting, $part, $parts[$art] ?? null, $types);
+        if ($entry !== null) $parts[$art] = $entry;
+    }
+    $catalog['parts'] = array_values($parts);
+    return $catalog;
+}
+
+function warehouse_catalog_public_photo(array $segments): void {
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    if (count($segments) !== 3 || !preg_match('~^[0-9]{1,12}$~D', $segments[1]) ||
+        !preg_match('~^([a-f0-9]{64})\.jpg$~D', $segments[2], $match)) {
+        http_response_code(404); return;
+    }
+    try {
+        $db = warehouse_catalog_reader();
+        if (warehouse_catalog_revision($db) === '') { http_response_code(404); return; }
+        $query = $db->prepare("SELECT w.part_id,w.settings,d.data FROM warehouse_catalog w
+            JOIN docs d ON d.collection='parts' AND d.id=w.part_id WHERE w.art=?");
+        $query->execute([$segments[1]]);
+        $row = $query->fetch();
+        if (!$row) { http_response_code(404); return; }
+        $setting = json_decode($row['settings'], true, 64, JSON_THROW_ON_ERROR);
+        $part = json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+        if (!$setting['visible'] || (string)($part['art'] ?? '') !== $segments[1] || !in_array($match[1], $setting['images'], true)) {
+            http_response_code(404); return;
+        }
+        $stream = @fopen(warehouse_catalog_photo_path($row['part_id'], $match[1]), 'rb');
+        if ($stream === false) { http_response_code(404); return; }
+        header('Content-Type: image/jpeg');
+        fpassthru($stream);
+        fclose($stream);
+    } catch (Throwable $e) {
+        error_log('warehouse catalog photo: ' . $e->getMessage());
+        http_response_code(503);
+    }
+}

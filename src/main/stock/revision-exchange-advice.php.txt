@@ -1,0 +1,124 @@
+<?php
+declare(strict_types=1);
+
+// Shared vocabulary for task.json and the proposal validator. Never authorizes an operation.
+function revision_exchange_advice_contract(): array {
+    return [
+        'channels'=>['ozon','avito','site'],
+        'currency'=>'RUB',
+        'optionalAdvice'=>['notes','discrepancies','confidence','sources','competitors','priceReason','photoAdvice','staffTasks','actions','variants'],
+        'confidenceFields'=>['title','description','pn','attributes','seo','compatibility'],
+        'confidenceLevels'=>['high','medium','low'],
+        'actions'=>['keep','review','bind','update','price','restore','create'],
+        'variantFields'=>['title','description','attributes'],
+    ];
+}
+
+function revision_advice_object(mixed $value,array $keys,string $field): array {
+    if (!is_array($value) || array_is_list($value) || array_diff(array_keys($value),$keys)) {
+        throw new InvalidArgumentException('Проверьте состав полей '.$field.'.');
+    }
+    return $value;
+}
+
+function revision_advice_list(mixed $value,string $field): array {
+    if (!is_array($value) || !array_is_list($value) || count($value)>20) {
+        throw new InvalidArgumentException('В '.$field.' ожидается список до 20 элементов.');
+    }
+    return $value;
+}
+
+function revision_advice_text(mixed $value,int $limit,string $field): string {
+    if (!is_string($value) || mb_strlen($value,'UTF-8')>$limit ||
+        preg_match('/[<>\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u',$value)!==0 || trim($value)==='') {
+        throw new InvalidArgumentException('В '.$field.' нужен текст без HTML до '.$limit.' символов.');
+    }
+    return trim($value);
+}
+
+function revision_advice_url(mixed $value,string $field): string {
+    $url=revision_advice_text($value,2048,$field);
+    if (!filter_var($url,FILTER_VALIDATE_URL) || !str_starts_with($url,'https://') ||
+        parse_url($url,PHP_URL_USER)!==null || str_contains($url,'\\')) {
+        throw new InvalidArgumentException('В '.$field.' нужна HTTPS-ссылка без данных для входа.');
+    }
+    return $url;
+}
+
+function revision_advice_attributes(mixed $fields): array {
+    if (!is_array($fields) || array_is_list($fields) || count($fields)>150) {
+        throw new InvalidArgumentException('В варианте карточки ожидается от 1 до 150 характеристик.');
+    }
+    $result=[];
+    foreach ($fields as $key=>$value) {
+        $name=revision_advice_text($key,160,'advice.variants.attributes');
+        if (isset($result[$name]) || in_array($name,['__proto__','prototype','constructor'],true) ||
+            (!is_string($value) && !is_int($value) && !(is_float($value) && is_finite($value)))) {
+            throw new InvalidArgumentException('Проверьте характеристики варианта карточки.');
+        }
+        $result[$name]=revision_advice_text((string)$value,2000,'advice.variants.attributes');
+    }
+    return $result;
+}
+
+/** Proposal-only, inert owner notes. No fetching links, resolving IDs or assigning work. */
+function revision_exchange_advice(mixed $value): array {
+    $contract=revision_exchange_advice_contract();
+    $advice=revision_advice_object($value,$contract['optionalAdvice'],'advice');
+    foreach (['notes','discrepancies','photoAdvice','staffTasks'] as $name) {
+        if (!array_key_exists($name,$advice)) continue;
+        foreach (revision_advice_list($advice[$name],'advice.'.$name) as $i=>$text) {
+            $advice[$name][$i]=revision_advice_text($text,2000,'advice.'.$name);
+        }
+    }
+    if (array_key_exists('priceReason',$advice)) {
+        $advice['priceReason']=revision_advice_text($advice['priceReason'],4000,'advice.priceReason');
+    }
+    if (array_key_exists('confidence',$advice)) {
+        foreach (revision_advice_object($advice['confidence'],$contract['confidenceFields'],'advice.confidence') as $level) {
+            if (!in_array($level,$contract['confidenceLevels'],true)) throw new InvalidArgumentException('Проверьте уровень уверенности в advice.confidence.');
+        }
+    }
+    if (array_key_exists('sources',$advice)) {
+        foreach (revision_advice_list($advice['sources'],'advice.sources') as $i=>$entry) {
+            $source=revision_advice_object($entry,['label','url'],'advice.sources');
+            $advice['sources'][$i]=[
+                'label'=>revision_advice_text($source['label']??null,500,'advice.sources.label'),
+                'url'=>revision_advice_url($source['url']??null,'advice.sources.url'),
+            ];
+        }
+    }
+    if (array_key_exists('competitors',$advice)) {
+        foreach (revision_advice_list($advice['competitors'],'advice.competitors') as $i=>$entry) {
+            $item=revision_advice_object($entry,['channel','price','url','date'],'advice.competitors');
+            $channel=$item['channel']??null;
+            $price=$item['price']??null;
+            $date=$item['date']??null;
+            if (!in_array($channel,$contract['channels'],true)) throw new InvalidArgumentException('Проверьте канал сравнения цен.');
+            if ((!is_int($price) && !is_float($price)) || !is_finite($price) || $price<=0 || $price>99999999.99 || round($price,2)!==(float)$price) {
+                throw new InvalidArgumentException('Проверьте цену конкурента в рублях.');
+            }
+            if (!is_string($date) || !preg_match('/^([0-9]{4})-([0-9]{2})-([0-9]{2})$/D',$date,$parts) ||
+                !checkdate((int)$parts[2],(int)$parts[3],(int)$parts[1])) {
+                throw new InvalidArgumentException('Укажите дату сравнения цен в формате ГГГГ-ММ-ДД.');
+            }
+            $url=revision_advice_url($item['url']??null,'advice.competitors.url');
+            $advice['competitors'][$i]=compact('channel','price','url','date');
+        }
+    }
+    if (array_key_exists('actions',$advice)) {
+        foreach (revision_advice_object($advice['actions'],$contract['channels'],'advice.actions') as $action) {
+            if (!in_array($action,$contract['actions'],true)) throw new InvalidArgumentException('Проверьте рекомендацию в advice.actions.');
+        }
+    }
+    if (array_key_exists('variants',$advice)) {
+        foreach (revision_advice_object($advice['variants'],$contract['channels'],'advice.variants') as $channel=>$variant) {
+            foreach (revision_advice_object($variant,$contract['variantFields'],'advice.variants.'.$channel) as $name=>$content) {
+                $advice['variants'][$channel][$name]=$name==='attributes'
+                    ?revision_advice_attributes($content)
+                    :revision_advice_text($content,$name==='title'?500:20000,'advice.variants.'.$channel.'.'.$name);
+            }
+        }
+    }
+    return $advice;
+}

@@ -1,0 +1,102 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild\Pilot;
+
+use PDO;
+use RuntimeException;
+use Throwable;
+
+const MAX_READING_AGE = 900;
+
+function reportPath(PDO $db): string
+{
+    $path = $db->query('PRAGMA database_list')->fetch()['file'];
+    if (!$path) throw new RuntimeException();
+    return $path.'.observation';
+}
+
+function reportSignature(PDO $db, string $body): string
+{
+    // Reject partial files, another pilot's data and unrelated files beside the database.
+    return hash_hmac('sha256','observations:'.$body,$db->query('SELECT seed FROM pilot_instance')->fetchColumn());
+}
+
+function readReport(PDO $db): ?array
+{
+    $path = reportPath($db);
+    if (!is_file($path)) return null;
+    if (is_link($path) || (fileperms($path)&0077)) throw new RuntimeException();
+    $file = file_get_contents($path,false,null,0,4194305);
+    $body = substr($file,65);
+    if (strlen($file)>4194304 || !hash_equals(reportSignature($db,$body),substr($file,0,64))) throw new RuntimeException();
+    return json_decode($body,true,32,JSON_THROW_ON_ERROR);
+}
+
+function recent(int $at, int $now): bool
+{
+    return $at<=$now && $now-$at<MAX_READING_AGE;
+}
+
+function overlay(PDO $db, array &$products, array &$result): void
+{
+    try {
+        $report = readReport($db);
+        if (!$report) return;
+        $now = time();
+        $result['observation'] = fields($report,'attempt methods issues since checked coverage unmatched') + ['ttl'=>MAX_READING_AGE];
+        foreach ($report['unmatched'] ?? [] as $art=>$state) {
+            $report['cards'][$art]['ozon'] = $state;
+        }
+        $events = array_filter($report['events'],fn($e)=>recent($e['received'],$now));
+        $expires = [];
+        foreach ($events as $event) $expires[] = $event['received']+MAX_READING_AGE;
+        if ($events) {
+            require_once __DIR__.'/forecast.php';
+            $projection = forecast($db,$events);
+            if ($result['tab']!=='stock') $result['observation']['events'] = $projection['rows'];
+        }
+        if ($result['tab']!=='stock') {
+            foreach ($report['events'] as $event) {
+                if (!recent($event['received'],$now)) $result['observation']['past'][] = $event;
+            }
+        }
+        foreach ($report['cards'] as $art=>$channels) {
+            if (!isset($products[$art])) continue;
+            $p = &$products[$art];
+            foreach ($channels as $channel=>$card) {
+                $at = $card['stock_at'] ?? $card['at'];
+                $card['fresh'] = recent($at,$now) && recent($card['at'],$now);
+                if ($card['fresh']) $expires[] = min($card['at'],$at)+MAX_READING_AGE;
+                $qty = $card['fresh'] ? ($card['qty'] ?? null) : null;
+                if ($qty!==null) {
+                    $target = $projection['targets'][$art] ?? $p['available'];
+                    // An incomplete physical count is not a request to zero a storefront.
+                    $ordersAt = $report['checked'][$channel.'.orders'] ?? 0;
+                    $card['estimate'] = $p['pending'] || !recent($ordersAt,$now) ? null : $target;
+                    $danger = $qty>0 && (($p['sync']['qty'] ?? null)===0 || $card['estimate']===0);
+                    if ($danger || ($card['estimate']!==null && $qty!==$target)) {
+                        $p['problem'] = true;
+                        $p['priority'] = min($p['priority'],$danger ? 0 : 1);
+                        $name = ['ozon'=>'Ozon','avito'=>'Авито','site'=>'Сайт'][$channel];
+                        $p['discrepancies'][] = $name.' · получено '.$qty.
+                            ($card['estimate']===null ? ', цель снимка 0' : ', прогноз '.$target);
+                    }
+                }
+                if ($channel==='ozon' && ($card['fresh'] && (!empty($card['stock_missing']) ||
+                    ($card['reason'] ?? '')==='conflict' || !empty($card['moderation'])))) {
+                    $p['problem'] = true;
+                    $p['priority'] = min($p['priority'],1);
+                    $p['discrepancies'][] = 'Ozon · '.($card['moderation'] ??
+                        (isset($card['reason']) ? 'проверить привязку' : 'нет подтверждённого остатка FBS'));
+                }
+                $p['observed'][$channel] = $card;
+            }
+            unset($p);
+        }
+        if ($expires) $result['observation']['expires'] = min($expires);
+        uasort($products,static fn($a,$b)=>($a['priority']<=>$b['priority']) ?: strnatcmp($a['art'],$b['art']));
+    } catch (Throwable) {
+        $result['observation'] = ['issues'=>['report'=>'Не удалось проверить наблюдения. Доступна только история.']];
+    }
+}

@@ -1,0 +1,657 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__.'/revision-batch.php';
+require_once __DIR__.'/revision-match.php';
+require_once __DIR__.'/intake-warehouse.php';
+
+// Evidence is kept with the existing versioned batch. Only completed checks enter the
+// per-unit register. Neither a draft nor its control pass contributes to availability.
+function physical_schema(PDO $db): void {
+    batch_schema($db);
+    $db->exec("CREATE TABLE IF NOT EXISTS stock_revision_units (
+        unit TEXT PRIMARY KEY, box TEXT NOT NULL, batch TEXT NOT NULL, checked TEXT NOT NULL,
+        stamp TEXT NOT NULL, approved INTEGER NOT NULL, note TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stock_revision_aliases (label TEXT PRIMARY KEY, unit TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS stock_revision_queue (
+        ref TEXT PRIMARY KEY, reason TEXT NOT NULL, batch TEXT NOT NULL, created TEXT NOT NULL, resolved TEXT
+    )");
+}
+
+function physical_queue(PDO $db, string $ref, string $reason, string $batch): void {
+    $db->prepare('INSERT INTO stock_revision_queue VALUES(?,?,?,?,NULL)
+        ON CONFLICT(ref) DO UPDATE SET reason=excluded.reason,batch=excluded.batch,resolved=NULL')
+        ->execute([$ref,$reason,$batch,gmdate('c')]);
+}
+
+function physical_label(PDO $db, string $id): ?array {
+    $select = $db->prepare('SELECT * FROM stock_revision_units WHERE unit=?');
+    $select->execute([$id]);
+    return $select->fetch() ?: null;
+}
+
+function physical_known(PDO $db, string $id): array {
+    $part = warehouse_catalog_document($db,'parts',$id);
+    if (!$part) return [];
+    $qty = warehouse_catalog_units($part);
+    $status = !empty($part['orderShipped']) ? 'shipped' : ($part['status'] ?? 'unknown');
+    $title = trim((string)($part['tname'] ?? ''));
+    if ($title==='') $title=trim((string)($part['category'] ?? ''));
+    $number = trim((string)($part['pnText'] ?? ''));
+    if (($title==='' || $number==='') && !empty($part['pnId'])) {
+        $reference=warehouse_catalog_document($db,'pns',(string)$part['pnId']);
+        if ($title==='') $title=(string)($reference['category'] ?? '');
+        if ($number==='') $number=(string)($reference['pn'] ?? '');
+    }
+    return [
+        'id'=>$id, 'art'=>(string)($part['art'] ?? ''), 'tname'=>$title,
+        'pn'=>$number, 'qty'=>$qty, 'status'=>$status,
+        'placeId'=>(string)($part['placeId'] ?? ''), 'location'=>(string)($part['location'] ?? ''),
+        'hold'=>!empty($part['hold']), 'free'=>warehouse_catalog_available($part)===1 && $qty===1
+            && empty($part['orderShipped']) && empty($part['stockOrderId']) && empty($part['dealId']),
+        'stamp'=>hash('sha256',json_encode($part,JSON_THROW_ON_ERROR)),
+    ];
+}
+
+function physical_unidentified(string $id, string $note, string $place=''): array {
+    return ['id'=>$id,'art'=>'','tname'=>$note ?: 'Не опознано','status'=>'unknown','qty'=>1,
+        'free'=>false,'hold'=>true,'placeId'=>$place,'location'=>'','stamp'=>''];
+}
+
+function physical_expected(PDO $db, string $box): array {
+    $map = stock_place_map($db);
+    $expected = [];
+    foreach (stock_revision_parts($db) as $id=>$p) {
+        if (stock_revision_box_of($map,(string)($p['placeId'] ?? '')) !== $box) continue;
+        if (!stock_revision_countable($p) && ($p['status'] ?? '')!=='defect') continue;
+        $expected[(string)$id] = ['id'=>(string)$id,'qty'=>warehouse_catalog_units($p),'art'=>(string)($p['art'] ?? '')];
+    }
+    $q = $db->prepare("SELECT unit FROM stock_revision_units WHERE box=? AND stamp='' AND checked<>''");
+    $q->execute([$box]);
+    foreach ($q->fetchAll(PDO::FETCH_COLUMN) as $id) $expected[$id] = ['id'=>$id,'qty'=>1,'art'=>''];
+    return $expected;
+}
+
+function physical_index(PDO $db, string $actor, bool $owner): array {
+    $boxes = $open = $queue = $closedBoxes = [];
+    foreach (stock_place_map($db) as $id=>$place) {
+        if (($place['kind'] ?? '')!=='box') continue;
+        $label = stock_place_label($db,(string)$id);
+        $title = (string)($place['title'] ?? '');
+        $boxes[] = ['id'=>(string)$id,'code'=>$place['code'],'title'=>$title,'label'=>trim($label.' '.$title)];
+    }
+    if (warehouse_catalog_has_table($db,'stock_revision_batches')) {
+        $closedBoxes = physical_closed_boxes($db);
+        foreach ($db->query("SELECT id,state,version,data FROM stock_revision_batches WHERE state!='closed'") as $item) {
+            $b = json_decode($item['data'],true,64,JSON_THROW_ON_ERROR);
+            $open[] = ['id'=>$item['id'],'box'=>$b['box'],'state'=>$item['state'],'count'=>count($b['rows'] ?? []),'parent'=>$b['parent'] ?? '',
+                'legacy'=>empty($b['physical']) && (!empty($b['input']) || $item['state']!=='draft'),
+                'mine'=>($b['actor'] ?? $actor)===$actor,'by'=>physical_name($b['actor'] ?? 'owner')];
+        }
+    }
+    if (warehouse_catalog_has_table($db,'stock_revision_queue')) {
+        $queue = $db->query('SELECT ref,reason FROM stock_revision_queue WHERE resolved IS NULL ORDER BY created,ref')->fetchAll();
+    }
+    return compact('boxes','open','queue','owner','closedBoxes');
+}
+
+function physical_closed_boxes(PDO $db): array {
+    $query = $db->query("SELECT id,json_extract(data,'$.box') box FROM stock_revision_batches
+        WHERE state='closed' AND json_extract(data,'$.physical')=1 ORDER BY rowid");
+    $parents = [];
+    foreach ($query as $item) $parents[$item['box']] = $item['id'];
+    return $parents;
+}
+
+function physical_name(string $actor): string {
+    return $actor==='owner' ? 'Владелец' : (explode(':',$actor,3)[2] ?? 'Сотрудник');
+}
+
+function physical_view(array $b, string $actor, bool $owner): array {
+    $b['mine'] = $b['actor']===$actor;
+    $b['canSwitchMode'] = $b['mine'] && physical_untouched($b);
+    $b['by'] = physical_name($b['actor']);
+    if (!$owner) unset($b['actor'],$b['handoffs']);
+    $b['rows'] = array_values($b['rows']);
+    $b['expected'] = array_values($b['expected']);
+    return $b;
+}
+
+function physical_untouched(array $batch): bool {
+    // Every successful scan, handoff, split, removal or print confirmation sets updated.
+    return !empty($batch['physical']) && $batch['state']==='draft' && !isset($batch['updated']) &&
+        !$batch['rows'] && !$batch['checked'] && !$batch['handoffs'];
+}
+
+function physical_check_prior_control(PDO $db, array $batch, string $unit): void {
+    // Follow this addendum back to its full inventory. Older full inventories are separate.
+    $query=$db->prepare("WITH RECURSIVE history(seq,data) AS (
+        SELECT rowid,data FROM stock_revision_batches WHERE id=? AND state='closed'
+        UNION ALL
+        SELECT prev.rowid,prev.data FROM stock_revision_batches prev JOIN history
+          ON prev.id=json_extract(history.data,'$.parent') AND prev.rowid<history.seq AND prev.state='closed'
+    ) SELECT data FROM history
+      WHERE EXISTS (SELECT 1 FROM json_each(history.data,'$.checked') WHERE key=?)
+      ORDER BY seq DESC LIMIT 1");
+    $query->execute([$batch['parent'],$unit]);
+    $raw=$query->fetchColumn();
+    if ($raw===false) return;
+    $prior=json_decode($raw,true,64,JSON_THROW_ON_ERROR);
+    $part=physical_known($db,$unit);
+    $places=stock_place_map($db);
+    $currentBox=stock_revision_box_of($places,$part['placeId'] ?? '');
+    if ($currentBox!=='' && $currentBox!==$batch['box']) {
+        $previousBox=stock_revision_box_of($places,$prior['rows'][$unit]['placeId'] ?? '');
+        $proof=physical_label($db,$unit);
+        $movedAfter=in_array($unit,$prior['placed'] ?? [],true) || ($previousBox!=='' && $previousBox!==$currentBox);
+        $checkedElsewhere=$proof && $proof['box']===$currentBox && $proof['checked']>$prior['closedAt'];
+        if ($movedAfter || $checkedElsewhere) return;
+    }
+    // A transfer deferred by the owner appears in the closed checks even without a unit proof.
+    throw new DomainException('Этот экземпляр уже прошёл контроль в этой коробке.');
+}
+
+function physical_claim(PDO $db, array $b, string $id): void {
+    intake_guard_physical($db,$id,$b['id']);
+    $q = $db->prepare("SELECT 1 FROM stock_revision_batches b,json_each(b.data,'$.units') u
+        WHERE b.state!='closed' AND b.id<>? AND u.value=? LIMIT 1");
+    $q->execute([$b['id'],$id]);
+    if ($q->fetchColumn()) throw new DomainException('Экземпляр уже отмечен в другой открытой коробке. Сначала сверьте обе ведомости.');
+    if (!empty($b['parent'])) physical_check_prior_control($db,$b,$id);
+}
+
+function physical_row(PDO $db, array $b, string $id, bool $fromQr): array {
+    if (!stock_photo_id($id)) throw new InvalidArgumentException('Проверьте код детали.');
+    physical_claim($db,$b,$id);
+    $row = physical_known($db,$id);
+    if (!$row) {
+        if (!empty($b['parent'])) throw new DomainException('Для дополнения выберите существующую складскую запись.');
+        $prior = physical_label($db,$id);
+        if (!$prior || $prior['stamp']!=='') throw new DomainException('QR отсутствует в базе. Проверьте прежнюю этикетку, не создавая копию.');
+        $row = physical_unidentified($id,$prior['note'],$prior['box']);
+    }
+    if ($row['qty']!==1) throw new DomainException('В строке несколько штук. Сначала разделите её на индивидуальные этикетки.');
+    $box = stock_revision_box_of(stock_place_map($db),$row['placeId']);
+    $row['transfer'] = ($row['placeId']!=='' && $box!==$b['box']) || (!$row['placeId'] && $row['location']!=='');
+    if ($row['transfer'] && !$fromQr) throw new DomainException('У детали другой адрес. Сканируйте её QR для переноса.');
+    $row['scanned'] = $fromQr;
+    return $row;
+}
+
+function physical_scan(PDO $db, array &$b, string $code): string {
+    if ($code==='TR1P'.$b['box']) {
+        $b['boxScan'] = gmdate('c');
+        return 'Коробка подтверждена';
+    }
+    if (str_starts_with($code,'TR1P')) throw new DomainException('Это другая коробка. Проверьте адрес.');
+    if (!preg_match('/^TR1U([A-Za-z0-9_-]{1,128})$/D',$code,$m)) throw new InvalidArgumentException('Сканируйте индивидуальный QR.');
+    $id = stock_unit_canonical($db,$m[1]);
+    foreach ($b['rows'] as $candidate) if (($candidate['alias'] ?? '')===$id) $id = $candidate['id'];
+    if ($b['state']==='control') {
+        if (empty($b['boxScan'])) throw new DomainException('Начните контроль с QR коробки.');
+        if (!isset($b['rows'][$id])) {
+            if (!empty($b['parent'])) throw new DomainException('Этого экземпляра нет в дополнении. Проверьте его QR.');
+            $b['unexpected'][$id] = gmdate('c');
+            return 'Лишний QR. Вернитесь к составу или зафиксируйте расхождение';
+        }
+        if (isset($b['checked'][$id])) return 'Повтор · уже проверено';
+        $b['checked'][$id] = gmdate('c');
+        return 'Проверено · '.($b['rows'][$id]['art'] ?: $id);
+    }
+    if (isset($b['rows'][$id])) return 'Повтор · уже в коробке';
+    $b['rows'][$id] = physical_row($db,$b,$id,true);
+    return 'Найдено · '.($b['rows'][$id]['art'] ?: $id);
+}
+
+function physical_issues(array $b): array {
+    $issues = [];
+    foreach ($b['expected'] as $expect) {
+        $id = $expect['id'];
+        if (!isset($b['checked'][$id]) || $expect['qty']!==1) {
+            $issues['find:'.$id] = ($expect['art'] ?: $id).' · искать в других коробках, без списания';
+        }
+    }
+    foreach ($b['rows'] as $row) {
+        $id = $row['id'];
+        if (!isset($b['checked'][$id])) $issues['find:'.$id] = ($row['art'] ?: $id).' · не подтверждено повторным сканированием';
+        elseif ($row['status']==='unknown' && empty($row['proposal'])) $issues['identify:'.$id] = $row['tname'].
+            (!empty($row['candidate'])?' · сверить прежний артикул в приёмке':' · определить деталь');
+        elseif ($row['status']==='reserved' && (!$row['placeId'] || !empty($row['transfer']))) {
+            $issues['review:'.$id] = $row['art'].' · сверить адрес резерва';
+        }
+        elseif (!empty($row['defect']) || in_array($row['status'],['sold','shipped','returning'],true)) {
+            $issues['review:'.$id] = $row['art'].' · сверить состояние и заказ';
+        }
+    }
+    foreach ($b['rows'] as $row) {
+        if (!empty($row['alias']) && isset($b['checked'][$row['id']])) unset($issues['find:'.$row['alias']]);
+    }
+    foreach ($b['unexpected'] as $id=>$_) $issues['extra:'.$id] = 'Лишний QR · '.$id;
+    return $issues;
+}
+
+// Proposals are a distinct union of latest verified IDs, never a delta against legacy stock.
+function physical_totals(PDO $db, array $articles): array {
+    $totals = [];
+    foreach (array_unique($articles) as $art) {
+        if ($art==='') continue;
+        $totals[$art] = ['verified'=>0,'available'=>warehouse_catalog_article_quantity($db,$art)];
+    }
+    $q = $db->query('SELECT unit,box,stamp FROM stock_revision_units WHERE approved=1');
+    $map = stock_place_map($db);
+    foreach ($q as $proof) {
+        $p = physical_known($db,$proof['unit']);
+        if (!$p || !isset($totals[$p['art']]) || !$p['free'] || $p['stamp']!==$proof['stamp']) continue;
+        if (stock_revision_box_of($map,$p['placeId'])===$proof['box']) $totals[$p['art']]['verified']++;
+    }
+    return $totals;
+}
+
+function physical_close(PDO $db, array &$b, array $request, ?array $plan): void {
+    if (empty($b['parent']) && physical_expected($db,$b['box'])!=$b['expected']) {
+        throw new DomainException('Состав по адресу изменился. Вернитесь к составу и повторите контроль.');
+    }
+    $new = physical_proposals($b);
+    if (count($new)!==($request['confirmNew'] ?? 0)) throw new DomainException('Отдельно подтвердите новые экземпляры.');
+    $roots = physical_new_roots($new);
+    $articles = $roots ? array_combine($roots,stock_allocate_articles($db,count($roots),$plan)) : [];
+    $issues = physical_issues($b);
+    $ack = batch_text($request['ack'] ?? '',240);
+    $selected = $request['selected'] ?? null;
+    if (!is_array($selected) || !array_is_list($selected) || array_diff($selected,array_keys($b['checked']))) {
+        throw new InvalidArgumentException('Согласовать можно только повторно отсканированные экземпляры.');
+    }
+    $transfers = $request['transfers'] ?? [];
+    if (!is_array($transfers) || !array_is_list($transfers)) throw new InvalidArgumentException('Сверьте переносы.');
+    $map = stock_place_map($db);
+    $now = gmdate('c');
+    $save = $db->prepare('INSERT INTO stock_revision_units VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(unit) DO UPDATE SET box=excluded.box,batch=excluded.batch,checked=excluded.checked,
+            stamp=excluded.stamp,approved=excluded.approved,note=excluded.note');
+    $resolve = $db->prepare('UPDATE stock_revision_queue SET resolved=? WHERE ref=?');
+    $b['approved'] = [];
+    $b['placed'] = [];
+    // Saving parent documents first also covers a primary label issued later than its sibling.
+    foreach (array_replace(array_fill_keys($roots,null),$b['rows']) as $row) {
+        $id = $row['id'];
+        $approve = in_array($id,$selected,true);
+        if (!isset($b['checked'][$id])) continue;
+        physical_claim($db,$b,$id);
+        $current = physical_known($db,$id);
+        if (($current['stamp'] ?? '')!==$row['stamp']) {
+            throw new DomainException('Карточка, заказ или адрес изменились. Вернитесь к составу и повторите сверку.');
+        }
+        if ($approve && (!$row['free'] || !empty($row['defect']))) throw new DomainException('В списке есть несвободный экземпляр.');
+        if (isset($new[$id])) {
+            $proposal=$new[$id];
+            $root=$proposal['sameAs'] ?? $id;
+            if ($root===$id) physical_check_new($db,$proposal);
+            $art=$articles[$root];
+            $part=['art'=>$art,'qty'=>1,'status'=>'stock','hold'=>true,'donorId'=>$proposal['donor'],
+                'tname'=>$proposal['title'],'pnText'=>$proposal['pn'],'task'=>'Требует исследования','revisionOrigin'=>$b['id']];
+            if ($root!==$id) $part['splitFrom']=$root;
+            stock_save_document($db,'parts',$id,$part);
+            stock_movement_log($db,'parts',$id,$art.' · '.$part['tname'],['qty'=>[0,1],'hold'=>[false,true]],'owner');
+            $current=$row=physical_known($db,$id);
+            $b['rows'][$id]=$row;
+        }
+        $transfer = !empty($row['transfer']);
+        $movable = $current && in_array($row['status'],['stock','listed','defect'],true)
+            && empty($row['defect']) && (!$transfer || ($row['scanned'] && $row['free']));
+        $same = $current && stock_revision_box_of($map,$row['placeId'])===$b['box'];
+        if ($transfer && (!in_array($id,$transfers,true) || !$movable)) {
+            if ($approve) throw new DomainException('Отдельно подтвердите перенос с прежнего адреса.');
+            $issues['review:'.$id] = ($row['art'] ?: $id).' · другой адрес, перенос отложен';
+            continue;
+        }
+        if ($current && !$same && !$movable) {
+            $issues['review:'.$id] = $row['art'].' · сверить адрес и состояние';
+            continue;
+        }
+        if ($current && !$same) {
+            $part = warehouse_catalog_document($db,'parts',$id);
+            $next = stock_place_bind_part($db,array_replace($part,['placeId'=>$b['box']]));
+            stock_guard_part_edit($db,$part,$next);
+            if (warehouse_catalog_available($part)!==warehouse_catalog_available($next) || !empty($part['avitoStockHold'])) {
+                throw new DomainException('Перенос затронет доступность. Сначала проверьте допуск к продаже.');
+            }
+            if (!empty($part['intakeReceipt'])) {
+                intake_place_locked($db,$part['intakeReceipt'],$id,$b['box'],$b['id']);
+            } else stock_save_part($db,$id,$part,$next,'owner');
+            $current = physical_known($db,$id);
+            $b['placed'][] = $id;
+        }
+        if (!empty($row['alias'])) {
+            $alias = $row['alias'];
+            if (physical_known($db,$alias) || stock_unit_canonical($db,$alias)!==$alias) throw new DomainException('Прежняя этикетка уже занята.');
+            $db->prepare('INSERT INTO stock_revision_aliases VALUES (?,?)')->execute([$alias,$id]);
+            $db->prepare('DELETE FROM stock_revision_units WHERE unit=? AND stamp=?')->execute([$alias,'']);
+            $resolve->execute([$now,'identify:'.$alias]);
+            unset($issues['find:'.$alias]);
+        }
+        if ($approve) $b['approved'][] = $id;
+        $save->execute([$id,$b['box'],$b['id'],$now,$current['stamp'] ?? '',(int)$approve,$row['tname']]);
+        $resolve->execute([$now,'find:'.$id]);
+        if ($current) $resolve->execute([$now,'identify:'.$id]);
+    }
+    foreach ($issues as $ref=>$reason) {
+        physical_queue($db,$ref,$reason,$b['id']);
+        if (str_starts_with($ref,'find:') || str_starts_with($ref,'review:')) {
+            $db->prepare('UPDATE stock_revision_units SET approved=0 WHERE unit=? AND box=?')->execute([explode(':',$ref,2)[1],$b['box']]);
+        }
+    }
+    if ($issues && $ack==='') throw new DomainException('Укажите решение по расхождениям. Списание не выполняется.');
+    $b['issues']=$issues;
+    $b['ack']=$ack;
+    $b['state']='closed';
+    $b['closedAt']=$now;
+    $b['verified']=count($b['checked']);
+    $b['totals']=physical_totals($db,array_column($b['rows'],'art'));
+}
+
+function physical_open(PDO $db, string $box, string $actor, bool $owner, bool $supplement = false, string $requestedParent = ''): array {
+    if ((stock_place_row($db,$box)['kind'] ?? '')!=='box') throw new InvalidArgumentException('Выберите существующую коробку.');
+    $b = batch_open_box($db,$box);
+    $parent = '';
+    if ($supplement) {
+        $parent = physical_closed_boxes($db)[$box] ?? '';
+        if ($parent==='' || ($requestedParent!=='' && $requestedParent!==$parent)) {
+            throw new DomainException('Обновите список и выберите закрытую ведомость этой коробки.');
+        }
+        if ($b && ($b['parent'] ?? '')!==$parent) throw new DomainException('В коробке уже идёт другая ревизия.');
+    }
+    if (!empty($b['physical'])) {
+        if (!$owner && $b['actor']!==$actor) throw new DomainException('Коробка уже у другого сотрудника. Попросите владельца передать её.');
+        return $b;
+    }
+    if ($b && ($b['state']!=='draft' || !empty($b['input']) || !empty($b['items']) || !empty($b['edits']) || !empty($b['donor']))) {
+        throw new DomainException('Завершите прежнюю ведомость со списком артикулов для этой коробки.');
+    }
+    $b ??= ['id'=>bin2hex(random_bytes(16)), 'version'=>0, 'state'=>'draft','box'=>$box];
+    if ($supplement) $b['parent']=$parent;
+    return batch_save($db,$b+['physical'=>true,'actor'=>$actor,'started'=>gmdate('c'),'expected'=>$supplement ? [] : physical_expected($db,$box),
+        'rows'=>[],'checked'=>[],'unexpected'=>[],'handoffs'=>[]]);
+}
+
+function physical_identify(PDO $db, array &$b, array $r): void {
+    $id = (string)($r['unit'] ?? '');
+    $old = $b['rows'][$id] ?? [];
+    if (($old['status'] ?? '')!=='unknown' || physical_known($db,$id)) throw new DomainException('Нужен QR неопознанной единицы.');
+    foreach ($b['rows'] as $key=>$other) {
+        if (($other['proposal']['sameAs'] ?? '')===$id) throw new DomainException('Сначала снимите привязку дополнительных экземпляров.');
+    }
+    if (($r['clear'] ?? false)===true) {
+        unset($b['rows'][$id]['proposal'],$b['rows'][$id]['candidate'],$b['rows'][$id]['pn']);
+        $b['rows'][$id]['tname']=physical_label($db,$id)['note'] ?? 'Не опознано';
+        return;
+    }
+    if (!empty($r['sameAs'])) {
+        $root=(string)$r['sameAs'];
+        $primary=$b['rows'][$root]['proposal'] ?? null;
+        if (!$primary || isset($primary['sameAs']) || $root===$id || !empty($old['candidate'])) {
+            throw new DomainException('Выберите первую новую единицу этой же детали.');
+        }
+        $b['rows'][$id]['proposal']=$primary+['sameAs'=>$root];
+        $b['rows'][$id]['tname']=$primary['title'];
+        $b['rows'][$id]['pn']=$primary['pn'];
+        return;
+    }
+    $target = (string)($r['target'] ?? '');
+    if (!empty($r['candidate'])) {
+        $art=batch_text($r['candidate'],32);
+        foreach (revision_match($db,$art) as $card) {
+            if ($card['art']!==$art || $card['id']!=='' || !$card['links']) continue;
+            unset($b['rows'][$id]['proposal']);
+            $b['rows'][$id]['candidate']=['art'=>$art,'links'=>$card['links']];
+            $b['rows'][$id]['tname']=$art.' · '.($card['tname'] ?: 'Карточка площадки');
+            return;
+        }
+        throw new DomainException('Совпадение изменилось. Обновите результаты поиска.');
+    }
+    if ($target!=='') {
+        if (isset($b['rows'][$target])) throw new DomainException('Экземпляр уже в коробке. Проверьте, не отсканировали ли одну деталь дважды.');
+        $row = physical_row($db,$b,$target,false);
+        if ($row['status']==='unknown') throw new DomainException('Нужна точная складская карточка.');
+        unset($b['rows'][$id]);
+        $b['rows'][$target] = $row+['alias'=>$id];
+        return;
+    }
+    if (!empty($old['candidate'])) throw new DomainException('Сначала сверьте найденную прежнюю карточку в приёмке.');
+    $name = batch_text($r['title'] ?? '',160);
+    $pn = batch_text($r['pn'] ?? '',120);
+    $donor = (string)($r['donor'] ?? '');
+    if (empty($name) || !warehouse_catalog_document($db,'donors',$donor) || ($r['confirmed'] ?? null)!==true) {
+        throw new DomainException('Подтвердите проверку дублей, название и партию поступления.');
+    }
+    $proposal=['title'=>$name,'pn'=>$pn,'donor'=>$donor];
+    physical_check_new($db,$proposal);
+    foreach ($b['rows'] as $other) {
+        if ($other['id']===$id || empty($other['proposal'])) continue;
+        $prior=$other['proposal'];
+        if (revision_match_key($name)===revision_match_key($prior['title']) ||
+            ($pn!=='' && revision_match_key($pn)===revision_match_key($prior['pn']))) {
+            throw new DomainException('Уже предложен такой товар. Подтвердите ещё один экземпляр с тем же артикулом либо оставьте на сверку.');
+        }
+    }
+    $b['rows'][$id]['proposal']=$proposal;
+    $b['rows'][$id]['tname']=$name;
+    $b['rows'][$id]['pn']=$pn;
+}
+
+function physical_check_new(PDO $db, array $proposal): void {
+    $pn=$proposal['pn'];
+    if (!warehouse_catalog_document($db,'donors',$proposal['donor'])) throw new DomainException('Партия недоступна.');
+    if (($pn!=='' && revision_match_pn_exists($db,$pn)) || revision_match_title_exists($db,$proposal['title'])) {
+        throw new DomainException('Найдено совпадение. Проверьте существующий артикул, включая архив.');
+    }
+}
+
+function physical_proposals(array $b): array {
+    $new=[];
+    foreach ($b['rows'] as $id=>$row) {
+        if (!empty($row['proposal']) && isset($b['checked'][$id]) && empty($row['defect'])) $new[$id]=$row['proposal'];
+    }
+    return $new;
+}
+
+function physical_new_roots(array $new): array {
+    $roots=[];
+    foreach ($new as $id=>$p) {
+        if (!isset($p['sameAs'])) $roots[]=$id;
+        elseif (!isset($new[$p['sameAs']]) || $new[$p['sameAs']]!==array_diff_key($p,['sameAs'=>true])) {
+            throw new DomainException('Первый экземпляр не прошёл контроль. Снимите предложение или повторите сверку.');
+        }
+    }
+    return $roots;
+}
+
+function physical_operation(PDO $db, array $r, string $actor, bool $owner): array {
+    $action = $r['action'] ?? '';
+    if ($action==='list') return physical_index($db,$actor,$owner);
+    if ($action==='search') return ['matches'=>revision_match($db,batch_text($r['query'] ?? '',160))];
+    if (!$owner && !in_array($action,['open','supplement','mode','scan','select','unknown','remove','defect','printed','control','revise','submit','read'],true)) {
+        throw new DomainException('Нужно подтверждение владельца.');
+    }
+    $plan=null;
+    if ($action==='approve' && !empty($r['confirmNew'])) {
+        $probe=batch_load($db,(string)($r['id'] ?? ''));
+        if (empty($probe['physical']) || $probe['state']!=='review' || $probe['version']!==($r['version'] ?? null)
+            || count(physical_proposals($probe))!==$r['confirmNew']) throw new DomainException('Повторите сверку новых деталей.');
+        $plan=stock_article_preflight($db,count(physical_new_roots(physical_proposals($probe))));
+    }
+    return stock_transaction($db,static function()use($db,$r,$actor,$owner,$action,$plan) {
+        if (!$owner && PHP_SAPI!=='cli') {
+            $live=revision_staff_current($db,(string)($_SESSION['revision_staff'] ?? ''));
+            if (!$live || revision_staff_actor($live)!==$actor) throw new DomainException('Смена завершена.');
+        }
+        physical_schema($db);
+        if ($action==='resolve') {
+            $reason=batch_text($r['reason'] ?? '',240);
+            if ($reason==='') throw new InvalidArgumentException('Зафиксируйте результат проверки.');
+            $db->prepare("UPDATE stock_revision_queue SET resolved=? WHERE ref=? AND resolved IS NULL")
+                ->execute([gmdate('c').' · '.$reason,(string)($r['ref'] ?? '')]);
+            return physical_index($db,$actor,$owner);
+        }
+        if ($action==='queue') {
+            $refs = preg_split('/[\s,;]+/',batch_text(str_replace(["\r","\n"],' ',(string)($r['articles'] ?? '')),1000),-1,PREG_SPLIT_NO_EMPTY);
+            if (!$refs) throw new InvalidArgumentException('Укажите артикулы.');
+            foreach (array_unique($refs) as $art) {
+                if (!preg_match('/^[1-9][0-9]{3,4}$/D',$art)) throw new InvalidArgumentException('Проверьте артикулы для сверки.');
+                physical_queue($db,'art:'.$art,'Проверить экземпляры, заказы и привязки до изменения продаж','');
+            }
+            return physical_index($db,$actor,$owner);
+        }
+        if ($action==='open' || $action==='supplement') {
+            $b = physical_open($db,(string)($r['box'] ?? ''),$actor,$owner,$action==='supplement',(string)($r['parent'] ?? ''));
+            return ['batch'=>physical_view($b,$actor,$owner)];
+        }
+        $id = (string)($r['id'] ?? '');
+        $b = $id!=='' ? batch_load($db,$id) : null;
+        if (empty($b['physical']) || (!$owner && $b['actor']!==$actor)) throw new DomainException('Ведомость недоступна.');
+        if ($action==='read') return ['batch'=>physical_view($b,$actor,$owner)];
+        if (($r['version'] ?? null)!==$b['version']) throw new DomainException('Ведомость изменилась. Обновите её перед продолжением.');
+        if ($b['state']==='closed') throw new DomainException('Ведомость закрыта.');
+        if (!empty($b['parent']) && in_array($action,['unknown','identify'],true)) {
+            throw new DomainException('Для дополнения выберите существующую складскую запись.');
+        }
+        if ((stock_place_row($db,$b['box'])['kind'] ?? '')!=='box') throw new DomainException('Коробка недоступна.');
+        if ($b['actor']!==$actor && !in_array($action,['assign','approve','revise'],true)) throw new DomainException('Сначала примите ведомость у сотрудника.');
+        if ($action==='mode') {
+            if (!physical_untouched($b)) throw new DomainException('Сменить режим можно только до первого действия в черновике.');
+            $parent=physical_closed_boxes($db)[$b['box']] ?? '';
+            if ($parent==='' || $parent!==($r['parent'] ?? '')) throw new DomainException('Обновите список закрытых ведомостей.');
+            $mode=$r['mode'] ?? '';
+            if (!in_array($mode,['full','supplement'],true)) throw new InvalidArgumentException('Выберите режим ревизии.');
+            if ($mode==='supplement') {
+                $b['parent']=$parent;
+                $b['expected']=[];
+            } else {
+                unset($b['parent']);
+                $b['expected']=physical_expected($db,$b['box']);
+            }
+            return ['batch'=>physical_view(batch_save($db,$b),$actor,$owner)];
+        }
+        $unit = (string)($r['unit'] ?? '');
+        $message = '';
+        if ($action==='assign') {
+            require_once __DIR__.'/revision-staff.php';
+            $to = (string)($r['to'] ?? '');
+            $staff = array_filter(revision_staff_list($db),static fn($s)=>$s['active']);
+            if ($to!=='owner' && !in_array($to,array_column($staff,'actor'),true)) throw new DomainException('Сеанс сотрудника недоступен.');
+            $b['handoffs'][] = ['from'=>$b['actor'],'to'=>$to,'at'=>gmdate('c')];
+            $b['actor'] = $to;
+        } elseif ($action==='approve' && $b['state']==='review') {
+            physical_close($db,$b,$r,$plan);
+        } elseif ($action==='revise' && in_array($b['state'],['review','control'],true)) {
+            $b['state']='draft';
+            $b['checked']=$b['unexpected']=[];
+            unset($b['boxScan'],$b['issues']);
+            if (empty($b['parent'])) $b['expected']=physical_expected($db,$b['box']);
+            foreach ($b['rows'] as $key=>$row) {
+                if ($row['stamp']!=='') {
+                    $fresh=physical_known($db,$row['id']);
+                    if (!$fresh || $fresh['stamp']!==$row['stamp']) {
+                        unset($b['rows'][$key]);
+                        $message='Изменённые карточки исключены из прохода. Сканируйте их заново.';
+                    }
+                }
+            }
+        } elseif ($action==='scan' && in_array($b['state'],['draft','control'],true)) {
+            $message = physical_scan($db,$b,batch_text($r['code'] ?? '',160));
+        } elseif ($action==='submit' && $b['state']==='control') {
+            if (empty($b['boxScan']) || (!$b['checked'] && $b['rows'])) throw new DomainException('Сканируйте коробку и детали повторно.');
+            if (!empty($b['parent']) && (!$b['rows'] || count($b['checked'])!==count($b['rows']))) {
+                throw new DomainException('Сканируйте каждый экземпляр дополнения.');
+            }
+            $b['issues'] = physical_issues($b);
+            $b['state']='review';
+        } elseif ($b['state']==='draft') {
+            switch ($action) {
+                case 'select':
+                    if (isset($b['rows'][$unit])) { $message='Уже в ведомости'; break; }
+                    $row = physical_row($db,$b,$unit,false);
+                    if ($row['status']==='unknown') throw new DomainException('Сканируйте прежнюю этикетку.');
+                    $b['rows'][$unit]=$row;
+                    break;
+                case 'split':
+                    $known = physical_known($db,$unit);
+                    if (!$known || !in_array($known['status'],['stock','listed'],true) || $known['qty']<=1 ||
+                        $known['qty']>100 || ($r['qty'] ?? null)!==$known['qty']) throw new DomainException('Сверьте количество и статус.');
+                    physical_claim($db,$b,$unit);
+                    $ids = batch_selected_ids($db,[$unit=>$known['qty']],$known['qty']);
+                    if (empty($b['parent'])) $b['expected']=physical_expected($db,$b['box']);
+                    $message='Выдано этикеток для печати · '.count($ids).'. В коробку попадут только отсканированные.';
+                    $labels=array_map(static fn($id)=>physical_known($db,$id),$ids);
+                    break;
+                case 'unknown':
+                    $key = 'unit-'.bin2hex(random_bytes(12));
+                    $b['rows'][$key] = physical_unidentified($key,batch_text($r['note'] ?? '',160));
+                    $db->prepare("INSERT INTO stock_revision_units VALUES (?,'',?,'','',0,?)")
+                        ->execute([$key,$b['id'],$b['rows'][$key]['tname']]);
+                    physical_queue($db,'identify:'.$key,$b['rows'][$key]['tname'].' · проверить выданный QR',$b['id']);
+                    $message='Выдан постоянный QR. Наклейте его на экземпляр.';
+                    break;
+                case 'identify':
+                    physical_identify($db,$b,$r);
+                    break;
+                case 'defect':
+                    if (!isset($b['rows'][$unit])) throw new DomainException('Единица не найдена.');
+                    $b['rows'][$unit]['defect'] = empty($b['rows'][$unit]['defect']);
+                    break;
+                case 'remove':
+                    $row = $b['rows'][$unit] ?? null;
+                    if (!$row) throw new DomainException('Единица не найдена.');
+                    if (!empty($row['alias'])) {
+                        $alias = $row['alias'];
+                        $b['rows'][$alias]=physical_unidentified($alias,'Проверить совпадение');
+                    } elseif ($row['status']==='unknown' && (!empty($row['proposal']) || !empty($row['candidate']))) {
+                        throw new DomainException('Сначала снимите предложение, сохранив QR.');
+                    } elseif ($row['status']==='unknown' && !physical_label($db,$unit)) {
+                        throw new DomainException('Сохраните выданный QR до идентификации. Неподтверждённое оставьте на сверку.');
+                    }
+                    unset($b['rows'][$unit]);
+                    break;
+                case 'printed':
+                    foreach (($r['units'] ?? []) as $key) {
+                        if (!isset($b['rows'][$key])) throw new DomainException('Печатный список изменился.');
+                        $b['rows'][$key]['printed']=gmdate('c');
+                    }
+                    break;
+                case 'control':
+                    unset($b['boxScan']);
+                    $b['state']='control';
+                    $b['checked']=$b['unexpected']=[];
+                    break;
+                default: throw new DomainException('Действие недоступно в черновике.');
+            }
+        } else throw new DomainException('Обновите ведомость и проверьте этап.');
+        $b['updated']=gmdate('c');
+        return ['batch'=>physical_view(batch_save($db,$b),$actor,$owner),'message'=>$message,'labels'=>$labels ?? []];
+    });
+}
+
+function physical_endpoint(string $csrf, string $actor, bool $owner): void {
+    try {
+        $method = $_SERVER['REQUEST_METHOD'] ?? '';
+        if ($method==='GET') $r=['action'=>'list'];
+        elseif ($method==='POST') {
+            if ($csrf==='' || !hash_equals($csrf,(string)($_SERVER['HTTP_X_STOCK_CSRF'] ?? ''))) {
+                stock_json(403,['error'=>'Сессия устарела. Обновите страницу.']); return;
+            }
+            $raw = file_get_contents('php://input',false,null,0,131073);
+            if ($raw===false || strlen($raw)>131072) throw new InvalidArgumentException('Слишком большой запрос.');
+            $r = json_decode($raw,true,32,JSON_THROW_ON_ERROR);
+            if (!is_array($r)) throw new InvalidArgumentException('Проверьте формат запроса.');
+        } else { stock_json(405,['error'=>'Метод недоступен.']); return; }
+        $db=stock_db();
+        $result=physical_operation($db,$r,$actor,$owner);
+        if (!$owner && isset($result['matches'])) $result['matches']=revision_staff_photos($db,$result['matches']);
+        stock_json(200,$result);
+    } catch (DomainException $error) { stock_json(409,['error'=>$error->getMessage()]); }
+    catch (InvalidArgumentException | JsonException $error) { stock_json(422,['error'=>$error->getMessage()]); }
+    catch (Throwable $error) {
+        error_log('physical revision: '.$error->getMessage());
+        stock_json(500,['error'=>'Не удалось сохранить ревизию. Обновите ведомость.']);
+    }
+}

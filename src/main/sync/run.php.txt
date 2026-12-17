@@ -1,0 +1,1482 @@
+<?php
+// Запуск синхронизации (cron каждые 5 минут): https://shop.invalid/sync/run.php?k=КЛЮЧ
+declare(strict_types=1);
+require __DIR__ . '/lib.php';
+require __DIR__ . '/order-inbox.php';
+require_once __DIR__ . '/stock-control.php';
+require_once __DIR__ . '/batch-publish.php';
+
+$cli = PHP_SAPI === 'cli';
+if (!$cli && !check_key((string)($_GET['k'] ?? ''), RUN_KEY_HASH)) { http_response_code(404); exit; }
+header('Content-Type: text/plain; charset=utf-8');
+set_time_limit(240);
+
+$lock = fopen(data_dir() . '/run.lock', 'c');
+if (!$lock) { http_response_code(503); exit("stock lock unavailable\n"); }
+if (!flock($lock, LOCK_EX | LOCK_NB)) { echo "already running\n"; exit; }
+
+$c = cfg();
+if (empty($c['enabled'])) { echo "disabled\n"; exit; }
+$dry  = !empty($c['dry']);
+define('SYNC_DRY_RUN', $dry);
+$inboxAllocationPaused = false;
+$map  = jload('map');              // art => {name, avito, qty, ozon, ym}
+$st   = jload('state', []);
+$st['stock_decreases']=array_filter($st['stock_decreases']??[],static fn($at)=>$at>=time()-1800);
+$byAvito = [];
+foreach ($map as $art => $m) {
+    if (empty($m['avito'])) continue;
+    $listing = (string)$m['avito'];
+    $byAvito[$listing] = array_key_exists($listing, $byAvito) ? '' : (string)$art;
+}
+
+$now   = time();
+$inboxWorkUntil = microtime(true) + 60;
+$inboxGaps = $inboxPolled = [];
+$first = empty($st['last']);
+// Каждый источник продвигает окно только после успешного чтения.
+$lastPoll = $st['last_poll'] ?? [];
+$since = fn(string $platform): string => gmdate('Y-m-d\TH:i:s\Z',
+    max((int)($lastPoll[$platform] ?? $st['last'] ?? $now) - 900, $now - 86400 * 3));
+$events = [];   // [art, n, platform, ref]
+$notes  = [];   // прочие сообщения
+$errors = [];
+$journal = [];
+$st['tg_notices'] ??= [];
+$syncCrashPoint = static function (string $point): void {
+    if (PHP_SAPI !== 'cli' || getenv('SYNC_TEST_CRASH') !== '1') return;
+    $file = data_dir() . '/crash-at.txt';
+    if (is_file($file) && trim((string)file_get_contents($file)) === $point) exit(75);
+};
+
+try {
+    $warehouse = sync_warehouse_db();
+    $managed = $warehouse ? warehouse_catalog_sync_revisions($warehouse) : [];
+    $historicalOffers = $warehouse ? order_inbox_historical_offers($warehouse,$map) : [];
+    if (!$dry) {
+        if (!$warehouse) throw new RuntimeException('Регистрация заказов недоступна без SQLite склада.');
+        order_inbox_init($warehouse);
+        order_inbox_init_gaps($warehouse);
+        order_inbox_accept_legacy($warehouse,$st['order_inbox_legacy_receipts'] ?? []);
+        unset($st['order_inbox_legacy_receipts']);
+        $st['order_inbox_baseline'] ??= [
+            'ozon'=>(int)($lastPoll['ozon'] ?? $st['last'] ?? $now),
+            'ym'=>(int)($lastPoll['ym'] ?? $st['last'] ?? $now),
+            'avito'=>(int)($lastPoll['avito'] ?? $st['last'] ?? $now),
+        ];
+        $enabledSources = array_keys(array_filter(['ozon' => $c['ozon_client'] ?? null, 'ym' => $c['ym_key'] ?? null]));
+        $fallbackPoll = array_fill_keys($enabledSources, $st['last'] ?? null);
+        $inboxGaps = order_inbox_record_gaps($warehouse, $enabledSources, $lastPoll + $fallbackPoll, $now - 3 * 86400);
+    }
+    if (array_diff_key($st['warehouse_revisions'] ?? [], $managed)) {
+        throw new RuntimeException('В SQLite отсутствуют подключённые артикулы.');
+    }
+} catch (Throwable $e) {
+    logline('ERR склад: ' . $e->getMessage());
+    http_response_code(503);
+    exit("warehouse stock unavailable\n");
+}
+
+$inboxBaseline = $st['order_inbox_baseline'] ?? [];
+$conflictPilot = [];
+foreach ((array)($c['three_channel_conflict_pilot'] ?? []) as $art=>$pilotSince) {
+    if (!isset($managed[$art]) || !is_int($pilotSince) || $pilotSince <= 0 || $pilotSince > $now) continue;
+    $part = $map[$art] ?? [];
+    if (stock_targets($part,$c) === (market_sales_paused($c) ? ['ozon','avito'] : ['ozon','ym','avito']) && !empty($c['ym_key']) && ($byAvito[(string)($part['avito'] ?? '')] ?? null) === (string)$art) {
+        $conflictPilot[$art] = $pilotSince;
+        continue;
+    }
+    if ((string)$art !== '99041' || !$warehouse) continue;
+    try {
+        $grant = sale_admission_get($warehouse,'99041',true);
+        $channels = sale_admission_shared_channels(true,($grant['adoptAvito'] ?? null) === true);
+        if ($grant && sale_admission_waiting_avito($grant) && isset($grant['routes']['avito'])) $channels[] = 'avito';
+        if ($grant && sale_admission_is_shared($grant) && sale_admission_early_99041($grant) &&
+            array_keys($grant['routes']) === $channels &&
+            sale_admission_shared_scope($grant,'ozon',$c) && sale_admission_shared_scope($grant,'ym',$c)) {
+            if (isset($grant['routes']['avito']) && (!sale_admission_shared_scope($grant,'avito',$c) ||
+                ($byAvito[$grant['routes']['avito']['listingId']] ?? null) !== '99041')) continue;
+            $conflictPilot[$art] = $pilotSince;
+        }
+    } catch (Throwable $e) { $errors[] = 'Не удалось прочитать точный допуск 99041 для очереди конфликтов.'; }
+}
+$collectOrder = static function (string $platform, string $name, array $order, array &$seen, bool $existingOnly = false) use (
+    $warehouse, $managed, &$map, $first, $dry, $now, $inboxBaseline, $inboxGaps, $inboxAllocationPaused, $syncCrashPoint, $historicalOffers,
+    $conflictPilot, &$journal, &$notes, &$events
+): void {
+    $id = $order['id'];
+    if ($id === '') return;
+    $phase = sync_order_state($platform, $order);
+    $previous = $seen[$id] ?? null;
+    $outageReview = order_inbox_in_gap($inboxGaps[$platform] ?? [], $order);
+    $historical = $existingOnly || $first || $previous !== null || $outageReview;
+    if (!$dry) $historical = $historical || order_inbox_before_baseline($order,(int)($inboxBaseline[$platform] ?? $now));
+    $allocationPaused = $inboxAllocationPaused || ($platform === 'avito' && $existingOnly);
+    $registered = $dry ? null : order_inbox_register($warehouse, $platform, $order, $phase, $managed, $map, $historical, $now,
+        $allocationPaused, $outageReview, $historicalOffers[$platform] ?? [],
+        $platform === 'ozon' ? $events : []);
+    if ($phase === null) return;
+    $changes = [];
+    if ($registered && $registered['managed']) {
+        $native = array_replace($order,['items'=>$registered['native'],'avitoArticles'=>$registered['avitoArticles']]);
+        $changes = sync_warehouse_orders($warehouse, $registered['managed'], $platform, $native,
+            $registered['existingOnly'], $allocationPaused, $allocationPaused ? [] : $conflictPilot);
+        array_push($journal, ...$changes);
+        if ($changes) $syncCrashPoint('after-reserve');
+        foreach ($changes as $change) {
+            if (($change['art'] ?? null) === '99041' && ($change['state'] ?? null) === 'reserved') {
+                try {
+                    $current = sale_admission_get($warehouse,'99041',true);
+                    if ($current && sale_admission_waiting_avito($current) && $current['remaining'] === 0) {
+                        avito_first_99041_remove(DOCROOT.'/avito.xml',['adSha256'=>$current['proof']['pendingAvito']['adSha256']]);
+                    }
+                } catch (Throwable $e) { $notes[] = 'Не удалось убрать точную XML-строку Авито 99041 после резерва.'; }
+            }
+            if ($change['error'] !== '' && empty($change['stock_conflict'])) {
+                $notes[] = "⚠️ $name: заказ $id, артикул {$change['art']}. {$change['error']}";
+            }
+        }
+    }
+    if ($phase === 'partial-return') return;
+    if (in_array($phase, ['cancelled', 'returning'], true)) {
+        $seen[$id] = 'c';
+        if ($previous !== null && $previous !== 'c') {
+            $articles = [];
+            foreach ($order['items'] as [$art]) {
+                if (!isset($map[$art]) || isset($managed[$art])) continue;
+                if ($platform === 'avito' && !empty($registered['manualReview'][$art])) continue;
+                $articles[] = $art;
+                $journal[] = ['t' => 'cancel', 'art' => $art, 'pl' => $platform, 'ref' => (string)$id];
+            }
+            if ($articles) $notes[] = "↩️ $name: отменён заказ $id (" . implode(', ', $articles) . "). Сверьте возврат на склад.";
+        }
+        return;
+    }
+    if ($previous === null) {
+        $seen[$id] = $now;
+        $hasConflict = !$historical && $registered && sync_warehouse_order_conflicted($warehouse,$platform,(string)$id);
+        if (!$historical && !$hasConflict) {
+            // SQLite may have committed the reserve before the sync journal was saved.
+            if (!$changes && !empty($registered['managed'])) {
+                $prefix = sync_warehouse_order_prefix($platform, (string)$id);
+                $probe = $warehouse->prepare("SELECT data FROM docs WHERE collection='stockOrders' AND id >= ? AND id < ?");
+                $probe->execute([$prefix, substr($prefix, 0, -1) . '.']);
+                foreach ($probe->fetchAll(PDO::FETCH_COLUMN) as $raw) {
+                    $line = json_decode((string)$raw, true);
+                    if (!is_array($line) || !isset($registered['managed'][$line['art'] ?? ''])) continue;
+                    $journal[] = ['t' => 'stock_order', 'state' => (string)($line['state'] ?? $phase), 'art' => (string)$line['art'],
+                        'pl' => $platform, 'ref' => (string)$id, 'n' => (int)($line['qty'] ?? 0), 'error' => (string)($line['error'] ?? '')];
+                }
+            }
+            $status = (string)($order['status'] ?? 'new');
+            $ship = shipfmt($order['ship'] ?? '');
+            $journal[] = ['t' => 'order_notice', 'pl' => $platform, 'ref' => (string)$id, 'state' => $status,
+                'sync_id' => tg_notice_id($platform, (string)$id, $status),
+                'tg' => ['platform' => $platform, 'order' => (string)$id, 'state' => $status, 'text' =>
+                    "🆕 <b>Новый заказ $name</b> № " . h($id) . "\n" . h(items_line($order['items']))
+                    . ($ship !== '' ? "\n📦 Отгрузить до: <b>$ship</b>" : '')]];
+            logline("ORDER $name $id " . items_line($order['items']));
+        }
+    }
+    if ($registered !== null) {
+        foreach ($registered['legacy'] as [$art, $quantity, $itemName]) {
+            $event = [$art, $quantity, $platform, $id, $itemName];
+            if ($platform === 'avito') $event[] = $order + ['avitoArticles' => $registered['avitoArticles']];
+            $events[sync_warehouse_order_prefix($platform, $id).hash('sha256', $art)] = $event;
+        }
+    } elseif (!$historical) {
+        foreach ($order['items'] as [$art, $quantity, $itemName]) {
+            if ($quantity <= 0 || isset($managed[$art])) continue;
+            if (isset($map[$art])) $events[] = [$art, $quantity, $platform, $id, $itemName];
+            else $journal[] = ['t' => 'unmapped', 'art' => (string)$art, 'n' => $quantity, 'pl' => $platform, 'ref' => (string)$id, 'name' => $itemName];
+        }
+    }
+};
+
+/* ---------- Ozon ---------- */
+if (!empty($c['ozon_client'])) {
+    publication_worker_deadline(microtime(true)+18);
+    $seen = $st['seen_ozon'] ?? [];
+    try {
+        $open = $warehouse && $managed ? sync_warehouse_open_orders($warehouse, 'ozon') : [];
+        $recent = $since('ozon');
+        $to = gmdate('Y-m-d\TH:i:s\Z', $now + 60);
+        foreach (ozon_postings($recent, $to) as $p) {
+            $collectOrder('ozon', 'Ozon', $p, $seen);
+            unset($open[$p['id']]);
+        }
+        if (count($open) > 4) {
+            $earliest = (int)strtotime($recent);
+            foreach ($open as $created) {
+                $at = strtotime($created);
+                if ($at !== false && $at >= $now - 30 * 86400) $earliest = min($earliest, $at);
+            }
+            if ($earliest < (int)strtotime($recent)) {
+                foreach (ozon_postings(gmdate('Y-m-d\TH:i:s\Z', $earliest), $to) as $p) {
+                    if (!isset($open[$p['id']])) continue;
+                    $collectOrder('ozon', 'Ozon', $p, $seen, true);
+                    unset($open[$p['id']]);
+                }
+            }
+        }
+        foreach (array_keys($open) as $id) {
+            $collectOrder('ozon', 'Ozon', ozon_posting_by_id((string)$id), $seen, true);
+        }
+        $st['last_poll']['ozon'] = $now;
+        if (!$dry) $inboxPolled[] = 'ozon';
+    } catch (Throwable $e) { $st['last_poll']['ozon'] ??= $st['last'] ?? $now; $errors[] = 'Ozon: ' . $e->getMessage(); }
+    $st['seen_ozon'] = array_slice($seen, -3000, null, true);
+    publication_worker_deadline(null);
+}
+
+/* ---------- Яндекс Маркет ---------- */
+if (!empty($c['ym_key'])) {
+    publication_worker_deadline(microtime(true)+12);
+    $seen = $st['seen_ym'] ?? [];
+    try {
+        foreach (ym_orders($since('ym')) as $o) {
+            $collectOrder('ym', 'Я.Маркет', $o, $seen);
+        }
+        $st['last_poll']['ym'] = $now;
+        if (!$dry) $inboxPolled[] = 'ym';
+    } catch (Throwable $e) { $st['last_poll']['ym'] ??= $st['last'] ?? $now; $errors[] = 'Я.Маркет: ' . $e->getMessage(); }
+    $st['seen_ym'] = array_slice($seen, -3000, null, true);
+    publication_worker_deadline(null);
+}
+
+if (!$dry) {
+    try { order_inbox_alert_gap($warehouse, $c, $now); }
+    catch (Throwable $e) { logline('GAP: невозможно сохранить состояние предупреждения.'); }
+}
+
+/* ---------- Avito ---------- */
+publication_worker_deadline(microtime(true)+24);
+$avitoFirst = null;
+if (!$dry && isset($c[AVITO_FIRST_99041])) {
+    try {
+        $avitoFirst = avito_first_99041_prepare($warehouse,$c,$map,$st,$now);
+        if (isset($avitoFirst['listing'])) {
+            $byAvito[$avitoFirst['listing']] = '99041';
+            $grant = sale_admission_get($warehouse,'99041',true);
+            if ($grant && sale_admission_waiting_avito($grant) &&
+                !sale_admission_waiting_avito_attach($warehouse,$c,$map,$st,$avitoFirst['listing'],$now)) {
+                throw new RuntimeException('Объявление Авито 99041 не смогло присоединиться к общей складской единице.');
+            }
+        }
+    } catch (Throwable $e) { $avitoFirst = null; $errors[] = $e->getMessage(); }
+}
+$avitoFirstOpened = $st[AVITO_FIRST_99041]['openedAt'] ?? null;
+$avitoFirstAwaiting = isset($c[AVITO_FIRST_99041]) && is_int($avitoFirstOpened) && empty($st[AVITO_FIRST_99041]['listing']);
+$avitoFirstUnboundPoll = false;
+$avitoFirstOpenOrdersClear = false;
+// Без согласованной границы сверки остаётся прежняя пауза записи заказов.
+$avitoEpoch = $c['avito_order_epoch'] ?? null;
+$avitoStoredEpoch = $st['avito_order_epoch'] ?? null;
+$avitoPilot = [];
+$configuredAvitoArticles = $c['avito_order_articles'] ?? null;
+if ($avitoEpoch === null && isset($avitoFirst['listing'])) {
+    $avitoEpoch = $avitoFirstOpened - 1;
+    $configuredAvitoArticles = ['99041'];
+}
+if (is_int($avitoEpoch) && $avitoEpoch > 0 && is_array($configuredAvitoArticles) && array_is_list($configuredAvitoArticles)) {
+    foreach ($configuredAvitoArticles as $article) {
+        if (!is_string($article) || !preg_match('/^[1-9][0-9]{0,31}$/D', $article) ||
+            !isset($managed[$article]) || isset($avitoPilot[$article])) {
+            $avitoPilot = [];
+            break;
+        }
+        $listing = (string)($map[$article]['avito'] ?? '');
+        if (!preg_match('/^[1-9][0-9]{0,31}$/D', $listing) || ($byAvito[$listing] ?? null) !== $article) {
+            $avitoPilot = [];
+            break;
+        }
+        $avitoPilot[$article] = $listing;
+    }
+    ksort($avitoPilot, SORT_STRING);
+}
+$avitoPollComplete = false;
+$avitoOrderFloor = $now - 3 * 86400;
+$avitoOrderAnchor = (int)($lastPoll['avito'] ?? $st['avito_order_anchor'] ?? $st['last'] ?? $now);
+$avitoReconcileHold = $dry || !$avitoPilot || !is_int($avitoEpoch) || $avitoEpoch <= 0 || $avitoEpoch > $now ||
+    ($avitoStoredEpoch === null ? $avitoEpoch < $avitoOrderAnchor :
+        ($avitoStoredEpoch !== $avitoEpoch || ($st['avito_order_articles'] ?? null) !== $avitoPilot));
+$avitoCursor = !$avitoReconcileHold && $avitoStoredEpoch === null ? $avitoEpoch : $avitoOrderAnchor;
+$avitoOrderGap = $avitoCursor < $avitoOrderFloor || $avitoCursor > $now ||
+    ($avitoStoredEpoch !== null && $avitoCursor < $avitoStoredEpoch);
+if (!empty($c['avito_id']) && !isset($lastPoll['avito'])) {
+    // Other channels keep moving state.last, including while Avito is paused or returns 403.
+    $st['avito_order_anchor'] = $avitoOrderAnchor;
+}
+$avitoRecent = max($avitoCursor - 900, $avitoOrderFloor);
+$avitoFirstOrdersAreClear = static function (array $orders) use ($avitoFirstAwaiting,$avitoFirstOpened,$avitoOrderFloor): bool {
+    if (!$avitoFirstAwaiting) return true;
+    if ($avitoFirstOpened < $avitoOrderFloor) return false;
+    foreach ($orders as $order) {
+        if ((order_inbox_timestamp($order['created']) ?? 0) < $avitoFirstOpened ||
+            sync_order_state('avito',$order) === 'cancelled') continue;
+        foreach ($order['items'] as $item) if ($item[0] === '') return false;
+    }
+    return true;
+};
+$ordinaryT0 = $c['avito_operational_t0'] ?? null;
+$ordinaryStoredT0 = $st['avito_operational_t0'] ?? null;
+$ordinaryRequested = $ordinaryT0 !== null || $ordinaryStoredT0 !== null;
+$ordinaryCursor = $lastPoll['avito_operational'] ?? $ordinaryT0;
+$ordinaryReady = !$dry && is_int($ordinaryT0) && $ordinaryT0 > 0 && $ordinaryT0 <= $now &&
+    is_int($ordinaryCursor) && $ordinaryCursor >= max($ordinaryT0,$avitoOrderFloor) && $ordinaryCursor <= $now &&
+    ($ordinaryStoredT0 === null || $ordinaryStoredT0 === $ordinaryT0);
+$ordinaryRecent = $ordinaryReady ? max($ordinaryCursor-900,$avitoOrderFloor) : $now;
+$ordinaryFollowExisting = !$dry && is_int($ordinaryStoredT0);
+$ordinaryComplete = false;
+$avitoPilotReady = !$avitoReconcileHold && !$avitoOrderGap;
+$avitoOrdinary = [];
+if ($ordinaryReady || $ordinaryFollowExisting) {
+    $bindings = publication_bindings_cache();
+    $bindingOwners = [];
+    foreach ($bindings as $article=>$entry) {
+        $id = $entry['avito'] ?? null;
+        if (is_int($id) || is_string($id)) $bindingOwners[$id][$article] = true;
+    }
+    foreach ($map as $article=>$entry) {
+        $id = $entry['sale_ids']['avito'] ?? null;
+        if (is_int($id) || is_string($id)) $bindingOwners[$id][$article] = true;
+    }
+    foreach ($byAvito as $listing=>$article) {
+        $id = (string)$listing;
+        $raw = $map[$article]['avito'] ?? null;
+        if ($article === '' || $article === '99041' || isset($avitoPilot[$article]) || !isset($managed[$article]) ||
+            (!is_int($raw) && !is_string($raw)) ||
+            (int)$id < 1 || (string)(int)$id !== $id ||
+            (isset($bindingOwners[$id]) && (count($bindingOwners[$id]) !== 1 || !isset($bindingOwners[$id][$article]))) ||
+            (string)($bindings[$article]['avito'] ?? $id) !== $id ||
+            (string)($map[$article]['sale_ids']['avito'] ?? $id) !== $id) continue;
+        $avitoOrdinary[$article] = $id;
+    }
+}
+if ($ordinaryT0 !== null && !$ordinaryReady && !$dry) {
+    $errors[] = 'Авито: обычный опрос ждёт подтверждённого T0 и непрерывного курсора. Новые резервы отложены.';
+}
+if (!empty($c['avito_id']) && !$dry && $avitoEpoch !== null && $avitoReconcileHold) {
+    $errors[] = 'Авито: граница эпохи или привязки артикулов пилота не подтверждены. Сохранена пауза резервирования.';
+}
+if (!empty($c['avito_id']) && !$avitoReconcileHold && $avitoOrderGap) {
+    $errors[] = 'Авито: непокрытый интервал заказов. Курсор и резервы сохранены до сверки.';
+}
+if (!empty($c['avito_id']) && ($avitoPilotReady || $ordinaryReady || $ordinaryFollowExisting)) {
+    try {
+        $seen = $st['seen_avito'] ?? [];
+        $start = min($avitoPilotReady ? $avitoRecent : $now,$ordinaryRecent);
+        if ($avitoFirstAwaiting && $avitoFirstOpened >= $avitoOrderFloor) {
+            $start = min($start,max($avitoOrderFloor,$avitoFirstOpened-1));
+        }
+        $openQuantities = [];
+        $open = $warehouse && $managed ? sync_warehouse_open_orders($warehouse, 'avito', $openQuantities) : [];
+        foreach ($open as $created) {
+            $at = order_inbox_timestamp($created);
+            if ($at !== null) $start = min($start,$ordinaryRequested ? max($avitoOrderFloor,$at-1) : $at-1);
+        }
+        // Legacy map rows and duplicate listing IDs are review-only. Use native warehouse reservations.
+        $mapped = array_intersect($byAvito,array_keys($managed));
+        if ($ordinaryRequested) {
+            $mapped = array_intersect_key($mapped,array_flip($avitoOrdinary+$avitoPilot));
+        }
+        $orders = avito_delivery_orders($start,$mapped,true);
+        $readCompletedAt = time();
+        $createdAt = $received = [];
+        foreach ($orders as $index => $order) {
+            $created = order_inbox_timestamp($order['created']);
+            if ($created === null || $created > $readCompletedAt) {
+                throw new RuntimeException('Авито: неверное время создания заказа. Курсор сохранён.');
+            }
+            if ($ordinaryReady && (isset($received[$order['id']]) || ($created > $ordinaryT0 && !$order['items'] &&
+                !order_inbox_terminal(sync_order_state('avito',$order) ?? '')))) {
+                throw new RuntimeException('Авито вернул повтор заказа или новый заказ без позиций. Курсор сохранён.');
+            }
+            $createdAt[$index] = $created;
+            $received[$order['id']] = true;
+        }
+        if ($ordinaryReady && $ordinaryStoredT0 === null) {
+            // Record the boundary before the first reservation, without advancing this or another channel's cursor.
+            $checkpoint = jload('state');
+            $checkpoint['avito_operational_t0'] = $ordinaryT0;
+            jsave('state',$checkpoint);
+            $st['avito_operational_t0'] = $ordinaryT0;
+        }
+        if ($ordinaryReady) asort($createdAt,SORT_NUMERIC);
+        foreach ($createdAt as $index=>$created) {
+            $order = $orders[$index];
+            if (!$ordinaryReady && !isset($open[$order['id']]) && (!$avitoPilotReady || $created <= $avitoEpoch)) continue;
+            if (!$ordinaryReady && $avitoFirstAwaiting && $avitoFirstOpened >= $avitoOrderFloor && $created >= $avitoFirstOpened) {
+                $order['items'] = array_values(array_filter($order['items'],static fn(array $item): bool => $item[0] !== ''));
+                if (!$order['items']) continue;
+            }
+            $narrowNew = $avitoPilotReady && $created > $avitoEpoch && $created >= $avitoRecent;
+            $ordinaryNew = $ordinaryReady && $created > $ordinaryT0 && $created >= $ordinaryRecent;
+            if (!$narrowNew && is_int($avitoFirstOpened) && $created < $avitoFirstOpened && !isset($open[$order['id']])) {
+                foreach ($order['items'] as &$item) if ($item[0] === '99041') $item[0] = '';
+                unset($item);
+            }
+            $order['avitoPilotArticles'] = $narrowNew || !$ordinaryNew ? $avitoPilot : [];
+            $order['avitoOperationalArticles'] = $ordinaryNew || !$narrowNew ? $avitoOrdinary : [];
+            if ($ordinaryNew) $order['avitoOperationalSince'] = $ordinaryT0;
+            if (isset($avitoFirst['listing'])) $order[AVITO_FIRST_99041] = $avitoFirst;
+            $collectOrder('avito','Avito',$order,$seen,!$narrowNew && !$ordinaryNew);
+        }
+        // dateFrom filters by creation time. A shipment can outlive the three-day poll window.
+        // Only reconcile existing reservations. A failed lookup must not discard the fresh poll.
+        $openComplete = true;
+        foreach (array_chunk(array_keys(array_diff_key($open, $received)), 20) as $ids) {
+            try {
+                $older = avito_delivery_orders(0, $mapped, true, $ids);
+                foreach ($older as $order) {
+                    $at = order_inbox_timestamp($order['created']);
+                    $expected = $openQuantities[$order['id']] ?? [];
+                    $actual = [];
+                    foreach ($order['items'] as [$article, $qty]) $actual[$article] = ($actual[$article] ?? 0) + $qty;
+                    ksort($expected);
+                    ksort($actual);
+                    if ($at === null || $at > time() || $at !== order_inbox_timestamp($open[$order['id']]) ||
+                        sync_order_state('avito', $order) === null || !$expected || $actual !== $expected) {
+                        throw new RuntimeException('Авито не подтвердил сведения об открытом заказе.');
+                    }
+                }
+                foreach ($older as $order) {
+                    $order['avitoPilotArticles'] = $avitoPilot;
+                    $order['avitoOperationalArticles'] = $avitoOrdinary;
+                    $collectOrder('avito','Avito',$order,$seen,true);
+                }
+            } catch (Throwable $e) {
+                $errors[] = 'Авито, открытые заказы: ' . $e->getMessage();
+                $openComplete = false;
+                break;
+            }
+        }
+        $st['seen_avito'] = array_slice($seen, -3000, null, true);
+        if ($avitoPilotReady) {
+            $st['last_poll']['avito'] = $now;
+            $st['avito_order_epoch'] = $avitoEpoch;
+            $st['avito_order_articles'] = $avitoPilot;
+            unset($st['avito_order_anchor']);
+            $avitoPollComplete = true;
+        }
+        if ($ordinaryReady) {
+            $st['last_poll']['avito_operational'] = $now;
+            $ordinaryComplete = true;
+        }
+        $avitoFirstUnboundPoll = $avitoFirst !== null && $avitoFirst['listing'] === null;
+        $avitoFirstOpenOrdersClear = $avitoFirstUnboundPoll && $avitoFirstOrdersAreClear($orders);
+        $st['avito_orders'] = $openComplete ? 'ok' : 'stale';
+    } catch (Throwable $e) {
+        $st['avito_orders'] = $e->getCode() === 403 ? 'access_denied' : 'stale';
+        if ($e->getCode() !== 403) $errors[] = $e->getMessage();
+    }
+} elseif (!empty($c['avito_id']) && ($avitoReconcileHold || !$avitoOrderGap)) {
+    try {
+        $firstProbe = $avitoFirst !== null && $avitoFirst['listing'] === null;
+        $observed = avito_delivery_orders($avitoRecent, $byAvito,$firstProbe);
+        if ($firstProbe) foreach ($observed as $order) {
+            $at = order_inbox_timestamp($order['created']);
+            if ($at === null || $at > time()) throw new RuntimeException('Авито не подтвердил окно первого заказа 99041.');
+        }
+        $avitoFirstUnboundPoll = $firstProbe;
+        $avitoFirstOpenOrdersClear = $avitoFirstUnboundPoll && $avitoFirstOrdersAreClear($observed);
+        if ($observed) {
+            if (!$dry) foreach ($observed as $order) {
+                // Replay the still unbound window through the exact listing once the autoload mapping appears.
+                if ($avitoFirstAwaiting && (order_inbox_timestamp($order['created']) ?? 0) >= $avitoFirstOpened) continue;
+                $unmapped = array_values(array_filter($order['items'], static fn(array $item): bool => $item[0] === ''));
+                if (!$unmapped) continue;
+                order_inbox_register($warehouse, 'avito', array_replace($order, ['items'=>$unmapped]),
+                    sync_order_state('avito', $order), $managed, $map, true, $now, true);
+            }
+            $notes[] = 'Авито: API показало ' . count($observed) . ' заказ(ов). Резерв и списание отложены до сверки.';
+        }
+    } catch (Throwable $e) {
+        $errors[] = 'Авито: чтение заказов не изменило склад. ' . $e->getMessage();
+    }
+}
+publication_worker_deadline(null);
+// Брони по прежнему сигналу остатков сохраняются для ручной сверки. Новый резерв создаёт заказ с его ID.
+$avitoStockHolds = [];
+$skipAvitoStock = [];
+if ($warehouse && !$dry && !empty($c['avito_id'])) {
+    foreach ($map as $art => $part) {
+        if (empty($part['avito_stock_reserve']) || empty($part['avito']) || !isset($managed[$art])) continue;
+        $listing = (string)$part['avito'];
+        foreach (warehouse_catalog_article_rows($warehouse, (string)$art) as $unit) {
+            if (($unit['status'] ?? '') === 'reserved' && (string)($unit['avitoStockHold'] ?? '') === $listing) {
+                $avitoStockHolds[$art] = $skipAvitoStock[$art] = true;
+                break;
+            }
+        }
+    }
+}
+
+// ---------- файл автозагрузки Avito (исходник в sync-data/avito_src.xml) ----------
+$feedSrc = data_dir() . '/avito_src.xml';
+$feedDst = dirname(__DIR__) . '/avito.xml';
+$feedSourcePresent = is_file($feedSrc);
+$feedPublicPresent = is_file($feedDst);
+$feedExpected = !empty($st['avito_feed_expected']) || $feedSourcePresent || $feedPublicPresent
+    || array_filter(array_column($map, 'feed_id'));
+$feedXml = $feedCur = '';
+$feedDocument = null;
+$feedNodes = $publicAds = [];
+$feedVerified = false;
+if ($feedExpected) {
+    $st['avito_feed_expected'] = true;
+    try {
+        if (!$feedSourcePresent) throw new RuntimeException('Нет исходного XML Авито.');
+        $feedXml = (string)file_get_contents($feedSrc);
+        [$feedDocument, $feedNodes] = publication_avito_index($feedXml);
+        if (!$feedPublicPresent) throw new RuntimeException('Нет публичного XML Авито для сверки действующих ID.');
+        $feedCur = (string)file_get_contents($feedDst);
+        [, $publicAds] = publication_avito_index($feedCur);
+        if (array_diff_key($publicAds, $feedNodes)) {
+            throw new RuntimeException('Источник потерял ID действующих объявлений, публичный XML сохранён.');
+        }
+        $feedVerified = true;
+    }
+    catch (Throwable $e) { $errors[] = 'файл автозагрузки: ' . $e->getMessage(); }
+}
+$feedIds = array_fill_keys(array_keys($feedNodes), true);
+$feedArts = [];
+foreach ($map as $art => $part) {
+    $id = (string)($part['feed_id'] ?? $art);
+    if (isset($feedIds[$id])) $feedArts[$art] = $id;
+}
+$avitoPositiveHold = [];
+if ((!$avitoPollComplete && ($avitoEpoch !== null || $avitoStoredEpoch !== null)) ||
+    (!$ordinaryComplete && $ordinaryRequested)) {
+    foreach ($map as $art => $part) {
+        $listing = $part['avito'] ?? null;
+        $directAvitoBound = (is_string($listing) || is_int($listing)) &&
+            preg_match('/^[1-9][0-9]{0,31}$/D', trim((string)$listing)) === 1;
+        $trackedAvitoBound = (isset($managed[$art]) || publication_managed($part, 'avito')) &&
+            (!empty($part['sale_ids']['avito']) || !empty($part['feed_id']) || isset($feedArts[$art]));
+        if ($directAvitoBound || $trackedAvitoBound) {
+            $avitoPositiveHold[$art] = true;
+        }
+    }
+}
+/* ---------- применяем продажи ---------- */
+$names = ['ozon' => 'Ozon', 'ym' => 'Я.Маркет', 'avito' => 'Avito'];
+$qtyState = $st['qty'] ?? [];
+$soldOut = [];
+$pending = $st['pending_stocks'] ?? [];
+$st['stock_dispatch'] ??= [];
+if (market_sales_paused($c)) {
+    // Preserve unconfirmed dispatches for reconciliation without replaying them.
+    foreach ($pending as $art => $targets) {
+        if (array_key_exists('ym',$targets)) $st['paused_market_stocks'][$art] ??= $targets['ym'];
+        unset($pending[$art]['ym']);
+        if (!$pending[$art]) unset($pending[$art]);
+    }
+}
+if (empty($st['stock_dispatch_initialized'])) {
+    // Очередь прежней версии не различает новые и уже отправленные задачи.
+    foreach ($pending as $art => $targets) {
+        $part = $map[$art] ?? [];
+        foreach (array_intersect(array_keys($targets), stock_targets($part, $c)) as $target) {
+            $direct = $target === 'ym' && publication_managed($part, 'ym') && !isset($part['revision_routes']['ym']);
+            $offer = $target === 'avito' ? (string)$part['avito'] : (string)$art;
+            $st['stock_dispatch'][$art][$target] ??= ['offer' => $offer, 'scope' => publication_stock_scope($target, $c, $direct)];
+        }
+    }
+    $st['stock_dispatch_initialized'] = true;
+}
+foreach ($st['stock_dispatch'] as $art => $targets) {
+    foreach (array_keys($targets) as $target) {
+        if ($target !== 'ym' || !market_sales_paused($c)) $pending[$art][$target] = true;
+    }
+}
+$sales = [];
+$legacyReceipts = [];
+foreach ($events as $key => $ev) {
+    [$art, $n, $pl, $ref] = $ev; $evName = $ev[4] ?? '';
+    if ($pl === 'avito' && isset($ev[5]) && !empty(sync_avito_manual_evidence($warehouse, $ev[5], $ev[5]['avitoArticles'])[$art])) {
+        unset($events[$key]);
+        continue;
+    }
+    $m = $map[$art];
+    $had = (int)($qtyState[$art] ?? $m['qty'] ?? 1);
+    $left = max(0, $had - $n);
+    if ($had>$left) $st['stock_decreases'][$art]=$now;
+    $qtyState[$art] = $left;
+    $legacyReceipts[] = [$pl,(string)$ref,(string)$art,$now];
+    if ($had > 0 && $left === 0) $soldOut[$art] = true;
+    $targets = [];
+    foreach (stock_targets($m, $c) as $target) {
+        if ($target === $pl && empty($pending[$art][$target])) continue;
+        $pending[$art][$target] = true;
+        $targets[] = $target;
+    }
+    $sales[] = ['t' => 'sale', 'art' => (string)$art, 'n' => (int)$n, 'pl' => $pl, 'ref' => (string)$ref,
+        'left' => $left, 'name' => (string)(($m['name'] ?? '') !== '' ? $m['name'] : $evName),
+        'avito' => (string)($m['avito'] ?? ''), 'targets' => $targets];
+}
+if ($dry) {
+    echo "ok events=" . count($events) . " errors=" . count($errors) . " (dry)\n";
+    exit;
+}
+
+$admissionArticles = $warehouse ? sale_admission_active_articles($warehouse) : [];
+$aliasHolds = order_inbox_alias_holds($warehouse,$historicalOffers);
+$ozonReviewHolds = order_inbox_ozon_holds($warehouse);
+$avitoFirstContentProof = null;
+$avitoFirstWaitingGrant = null;
+if (isset($admissionArticles[99041]) && is_int($avitoFirstOpened)) {
+    try {
+        $grant = sale_admission_get($warehouse,'99041',true);
+        $proof = $grant['proof']['avitoHandoff'] ?? [];
+        if ($grant && sale_admission_early_99041($grant) && ($grant['adoptAvito'] ?? null) === true &&
+            sale_admission_early_avito_feed_verified($proof,$c,$map)) $avitoFirstContentProof = $proof;
+        if ($grant && sale_admission_waiting_avito($grant)) $avitoFirstWaitingGrant = $grant;
+    } catch (Throwable $e) { $errors[] = 'Не удалось сохранить подтверждённую контентную строку Авито 99041.'; }
+}
+$avitoFirstExpose = $avitoFirst !== null && ($avitoFirstUnboundPoll || $avitoPollComplete) &&
+    (!$avitoFirstOpened || $avitoFirstOpened > $now-3*86400) &&
+    empty($st[AVITO_FIRST_99041]['closedAt']) &&
+    !isset($aliasHolds[99041]) && !$inboxAllocationPaused && avito_first_99041_unit($warehouse,$avitoFirst['proof']);
+$avitoFirstScoped = isset($c[AVITO_FIRST_99041]) || is_int($avitoFirstOpened);
+if ($avitoFirstScoped) $avitoPositiveHold[99041] = true;
+if (is_int($avitoFirstOpened) && !$avitoFirstExpose && $avitoFirstContentProof === null && $avitoFirstWaitingGrant === null) {
+    $st[AVITO_FIRST_99041]['closedAt'] ??= $now;
+}
+if ($avitoFirstExpose) $skipAvitoStock[99041] = true;
+// Повторно читаем состояние после заказов. Ревизия и очередь отправки сохраняются вместе.
+if ($warehouse) {
+    [$revisions, $available] = warehouse_catalog_stock_snapshot($warehouse, array_keys($map));
+    foreach (array_keys($avitoPilot) as $art) {
+        if (($available[$art] ?? 2) > 1) $avitoPositiveHold[$art] = true;
+    }
+    $managed = $revisions + $managed;
+    foreach ($revisions as $art => $revision) {
+        if (!isset($map[$art])) continue;
+        if (isset($admissionArticles[$art])) {
+            $qtyState[$art] = 0;
+            continue;
+        }
+        $part = $map[$art];
+        $qty = $available[$art];
+        if (!empty($part['revision_routes'])) {
+            require_once __DIR__.'/revision-channels.php';
+            $qty=min($qty,count(revision_channel_pool($warehouse,(string)$art)??[]));
+        }
+        $targets = stock_targets($part, $c);
+        $signature = stock_sync_signature($revision, $targets, $part, $c);
+        $oldQty = (int)($qtyState[$art] ?? $part['qty'] ?? 1);
+        if ($oldQty > 0 && $qty === 0) $soldOut[$art] = true;
+        if ($oldQty>$qty) $st['stock_decreases'][$art]=$now;
+        $qtyState[$art] = $qty;
+        if ($oldQty !== $qty || ($st['warehouse_revisions'][$art] ?? '') !== $signature) {
+            foreach ($targets as $target) $pending[$art][$target] = true;
+        }
+        $st['warehouse_revisions'][$art] = $signature;
+    }
+}
+
+// На первом запуске старые нулевые остатки служат исходным состоянием.
+$previousAvitoZero = array_fill_keys($st['avito_archive_zero'] ?? [], true);
+$archiveWatch = $st['avito_archive_watch'] ?? [];
+$avitoZero = [];
+foreach ($map as $art => $part) {
+    if (isset($avitoStockHolds[$art])) continue;
+    if (empty($part['avito']) && !isset($feedArts[$art]) && !isset($archiveWatch[$art])) continue;
+    if ((int)($qtyState[$art] ?? $part['qty'] ?? 1) > 0) continue;
+    $avitoZero[$art] = true;
+    if (!empty($c['avito_id']) && (isset($soldOut[$art]) ||
+        (isset($st['avito_archive_zero']) && !isset($previousAvitoZero[$art])))) {
+        $archiveWatch[$art] = [];
+    }
+}
+$archiveWatch = array_intersect_key($archiveWatch, $avitoZero);
+$st['avito_archive_watch'] = $archiveWatch;
+$st['avito_archive_zero'] = array_keys($avitoZero);
+
+// Фиксируем локальный остаток, обработанные заказы и очередь вместе, до вызовов API.
+$st['qty'] = $qtyState;
+$st['pending_stocks'] = $pending;
+$st['last'] = $now;
+$st['last_events'] = count($events);
+$st['pending_events'] ??= [];
+$conflictNotices = !$dry && $warehouse ? sync_warehouse_conflict_notices($warehouse) : [];
+if ($conflictNotices) {
+    $pendingIds = array_fill_keys(array_column($st['pending_events'],'sync_id'),true);
+    foreach ($conflictNotices as $notice) {
+        if (!isset($pendingIds[$notice['sync_id']]) && !isset($st['tg_notices'][$notice['sync_id']])) {
+            $journal[] = $notice;
+        }
+    }
+}
+foreach (array_merge($journal, $sales) as $entry) {
+    $entry['sync_id'] ??= bin2hex(random_bytes(16));
+    $st['pending_events'][] = $entry;
+}
+if ($legacyReceipts) $st['order_inbox_legacy_receipts'] = $legacyReceipts;
+jsave('state', $st);
+if ($conflictNotices) {
+    $syncCrashPoint('after-conflict-queue-save');
+    try { sync_warehouse_conflicts_queued($warehouse,array_keys($conflictNotices),$now); }
+    catch (Throwable $error) { $errors[] = 'Не удалось сохранить отметку очереди конфликтов заказов.'; }
+}
+if ($legacyReceipts) {
+    order_inbox_accept_legacy($warehouse,$legacyReceipts);
+    unset($st['order_inbox_legacy_receipts']);
+}
+
+$stockResults = [];
+$stockJobs = [];
+$pending = array_filter($pending);
+foreach ($pending as $art => $targets) {
+    if (isset($admissionArticles[$art])) continue;
+    $part = $map[$art] ?? [];
+    if (isset($skipAvitoStock[$art])) {
+        unset($pending[$art]['avito'], $targets['avito']);
+        if (!$pending[$art]) unset($pending[$art]);
+    }
+    foreach (array_intersect(array_keys($targets), stock_targets($part, $c)) as $target) {
+        if ($target === 'avito') unset($st['avito_stock_seen'][$art]);
+        $offer = $target === 'avito' ? (string)$part['avito'] : (string)$art;
+        $stockJobs[$target][$offer][] = (string)$art;
+    }
+}
+// После сбоя исходящий запрос не должен выглядеть как внешний переход 1 → 0.
+$st['pending_stocks'] = $pending;
+jsave('state', $st);
+$stockRounds=stock_control_rounds($stockJobs,$map,$qtyState,$st);
+
+// Чередуем площадки. Перед каждым запросом повторно читаем доступное количество.
+$retryStocks = [];
+$marketScope = publication_market_scope($c);
+$stockDeadline = microtime(true) + 75;
+if ($admissionArticles) {
+    try {
+        // Historical gap backfill uses only Ozon and Market; the shared grant additionally requires a full Avito poll.
+        $sharedAvitoReady = $avitoPollComplete && !$inboxAllocationPaused && isset($avitoPilot['99041'], $conflictPilot['99041']);
+        $admissionPolled = $sharedAvitoReady ? [...$inboxPolled, 'avito'] : $inboxPolled;
+        if ($avitoFirstWaitingGrant !== null && $avitoFirstOpenOrdersClear && !$inboxAllocationPaused &&
+            !isset($aliasHolds[99041])) $admissionPolled[] = 'avito-first-unbound';
+        $admissionAvitoHold = $avitoPositiveHold;
+        if ($sharedAvitoReady && $avitoFirstContentProof !== null && !isset($aliasHolds[99041])) {
+            unset($admissionAvitoHold[99041]);
+        }
+        $admissionDeadline=min($stockDeadline,microtime(true)+15);
+        publication_worker_deadline($admissionDeadline);
+        sale_admission_cycle($warehouse, $c, $map, $admissionPolled, $st, $pending, $admissionDeadline, $now, $errors, $admissionAvitoHold);
+    } catch (Throwable $error) {
+        $errors[] = 'Не удалось сохранить состояние точечного допуска.';
+    }
+}
+$stockFacts = [];
+$st['stock_control_errors'] = [];
+$stockBindings = stock_listing_bindings_read();
+$stockOwners = stock_control_owners($map,$stockBindings);
+$sendStocks = static function (
+    string $target, array $quantities, array $articlesByOffer, array $revisions, bool $directMarket
+) use ($warehouse, $c, $marketScope, $stockDeadline, $map, &$st, &$stockFacts, $stockBindings, $stockOwners, $dry): array {
+    if (!$quantities) return [];
+    $scope = publication_stock_scope($target, $c, $directMarket);
+    $results = $reconciled = $previousOnly = [];
+    foreach ($quantities as $offer => $qty) {
+        $art = $articlesByOffer[$offer];
+        $record = $st['stock_dispatch'][$art][$target] ?? null;
+        if ($target !== 'ym') {
+            $id = stock_control_id($target,$map[$art],$stockBindings[$art]??[]);
+            if (count($stockOwners[$target][$id]??[])>1 ||
+                stock_control_identity_error($target,$id,$map[$art],$stockBindings[$art]??[])) {
+                unset($quantities[$offer]);
+                $results[$offer]='Неоднозначная связь с карточкой.';
+                continue;
+            }
+            if ($record===null) continue;
+            if (($record['scope']??'')!==$scope || ($record['offer']??'')!==(string)$offer ||
+                (isset($record['id']) && $record['id']!==$id)) {
+                // Preserve the old ambiguity until reviewed. A distinct, proven target can still be closed.
+                $bound=(string)($stockBindings[$art][$target==='ozon'?'ozon_pid':'avito']??'');
+                if ($qty===0 && $id===$bound && preg_match('/^[1-9][0-9]*$/D',$id)) continue;
+                unset($quantities[$offer]);
+                $results[$offer]='Привязка или склад изменились. Нужна сверка.';
+                continue;
+            }
+            // A new protective zero supersedes an uncertain positive, never the reverse.
+            if ($qty===0 && ($record['qty']??null)>0) continue;
+            $fact = microtime(true)+1 < min($stockDeadline,publication_worker_deadline()??$stockDeadline)
+                ? stock_control_observe($art,$target,['id'=>$id,'target'=>$record['qty']??$qty],$c) : [];
+            if ($fact) $stockFacts[$art][$target]=$fact+['readingRevision'=>$revisions[$art]??null,'readingId'=>$id,'readingScope'=>$scope];
+            $decision=$target==='ozon' && $id===''?'wait':stock_control_retry($record,$fact,$qty);
+            if ($decision==='write') continue;
+            unset($quantities[$offer]);
+            if ($decision==='previous' && isset($record['revision'],$revisions[$art]) &&
+                $record['revision']!==$revisions[$art]) {
+                // Confirm only the prior version. Re-evaluate the newer one with all guards next cycle.
+                $previousOnly[$offer]=true;
+                $reconciled[$offer]=$qty;
+            } elseif ($decision==='done' && (($record['qty']??$qty)===$qty ||
+                ($target!=='avito' || $fact['active']===($qty>0)))) $reconciled[$offer]=$qty;
+            else $results[$offer]='Результат предыдущей отправки не сверен.';
+            continue;
+        }
+        if ($qty <= 0 || $record === null) continue;
+        $observed = microtime(true) < $stockDeadline && ($record['scope'] ?? '') === $scope && ($record['offer'] ?? '') === (string)$offer
+            ? ($target==='ym' && isset($map[$art]['revision_routes']['ym'])
+                ? revision_channel_market_readback($warehouse,(string)$art,$c)
+                : publication_observed_stock($target, (string)$offer, $c, $directMarket)) : ['status' => 'unreadable'];
+        if ($observed['status'] !== 'qty' || !empty($observed['reserved'])) {
+            unset($quantities[$offer]);
+            $results[$offer] = 'Результат предыдущей отправки не сверен.';
+        } elseif ($observed['qty'] === $qty) {
+            $reconciled[$offer] = $qty;
+            unset($quantities[$offer]);
+        }
+    }
+    try {
+        $latest = $warehouse ? warehouse_catalog_sync_revisions($warehouse) : [];
+    } catch (Throwable $e) {
+        return $results + array_fill_keys(array_keys($quantities + $reconciled), 'Остаток склада недоступен.');
+    }
+    $currentConfig = cfg();
+    $sameBindings=$target==='ym' || ($stockBindings===stock_listing_bindings_read() && $map===jload('map',[]));
+    $sameTarget = publication_stock_scope($target, $currentConfig, $directMarket) === $scope;
+    foreach ($quantities + $reconciled as $offer => $qty) {
+        $art = $articlesByOffer[$offer];
+        if (!$sameBindings || !$sameTarget || ($revisions[$art] ?? null) !== ($latest[$art] ?? null)
+            || ($qty > 0 && $target === 'ozon' && publication_managed($map[$art], 'ozon')
+                && !(market_sales_paused($currentConfig) && isset($map[$art]['revision_routes']['ozon']))
+                && publication_market_scope($currentConfig) !== $marketScope)) {
+            unset($quantities[$offer], $reconciled[$offer]);
+            $results[$offer] = 'Склад или его ревизия изменились, остаток отложен.';
+        }
+    }
+    if ($quantities && microtime(true) >= $stockDeadline && reset($quantities) > 0) {
+        return $results + array_fill_keys(array_keys($quantities + $reconciled), 'Сверка будет продолжена в следующем цикле.');
+    }
+    $saved = false;
+    foreach ($quantities as $offer => $qty) {
+        if ($qty === 0 || $target !== 'ym') continue;
+        $art = $articlesByOffer[$offer];
+        $st['stock_dispatch'][$art][$target] = ['offer' => (string)$offer, 'scope' => $scope,
+            'qty' => $qty, 'revision' => $revisions[$art] ?? null];
+        $saved = true;
+    }
+    // При остановке между запросом и ответом следующему циклу понадобится сверка.
+    if ($saved) {
+        jsave('state', $st);
+        try {
+            $latest = $warehouse ? warehouse_catalog_sync_revisions($warehouse) : [];
+        } catch (Throwable $e) {
+            return $results + array_fill_keys(array_keys($quantities + $reconciled), 'Остаток склада недоступен.');
+        }
+        foreach ($quantities + $reconciled as $offer => $qty) {
+            $art = $articlesByOffer[$offer];
+            if (($revisions[$art] ?? null) === ($latest[$art] ?? null)) continue;
+            unset($quantities[$offer], $reconciled[$offer]);
+            $results[$offer] = 'Ревизия склада изменилась, остаток отложен.';
+        }
+    }
+    $results += array_fill_keys(array_keys($reconciled), 'ok');
+    // The adapter calls this after its final admission filter, immediately before the transport.
+    $attempted=[];
+    $sending=static function(array $chunk) use (&$st,&$stockFacts,&$attempted,$articlesByOffer,$revisions,$target,$scope,$map,$warehouse,$stockBindings) {
+        $current=warehouse_catalog_sync_revisions($warehouse);
+        $bindings=stock_listing_bindings_read();
+        $liveMap=jload('map',[]);
+        if ($bindings!==$stockBindings || $liveMap!==$map) throw new RuntimeException('Изменились привязки.');
+        foreach ($chunk as $offer=>$qty) {
+            $art=$articlesByOffer[$offer];
+            if (($revisions[$art]??null)!==($current[$art]??null) || ($bindings[$art]??[])!==($stockBindings[$art]??[]) ||
+                ($map[$art]??null)!==($liveMap[$art]??null) || publication_stock_scope($target,cfg())!==$scope) {
+                throw new RuntimeException('Склад или привязка изменились перед передачей.');
+            }
+        }
+        foreach ($chunk as $offer=>$qty) {
+            $art=$articlesByOffer[$offer];
+            $id=stock_control_id($target,$map[$art],$bindings[$art]??[]);
+            $old=$st['stock_dispatch'][$art][$target]??null;
+            if ($old && (($old['scope']??'')!==$scope || ($old['offer']??'')!==(string)$offer ||
+                (isset($old['id']) && $old['id']!==$id))) {
+                $key=hash('sha256',json_encode([$art,$target,$old],JSON_THROW_ON_ERROR));
+                $st['stock_unresolved'][$key]=['art'=>$art,'channel'=>$target]+$old;
+            }
+            $attempted[$offer]=['id'=>$id,'scope'=>$scope,'qty'=>$qty,'at'=>time()];
+            $st['stock_dispatch'][$art][$target]=$attempted[$offer]+['offer'=>(string)$offer,
+                'revision'=>$revisions[$art]??null,'since'=>$st['stock_dispatch'][$art][$target]['since']??time()];
+            unset($stockFacts[$art][$target]);
+        }
+        jsave('state',$st);
+    };
+    if ($dry) return array_fill_keys(array_keys($quantities+$reconciled),'hold');
+    $reply=$directMarket ? publication_market_write($quantities,$marketScope) :
+        write_stock_quantities($target,$quantities,$c,$target==='ym'?null:$sending);
+    $results += $reply;
+    foreach ($attempted as $offer=>$attempt) {
+        $art=$articlesByOffer[$offer];
+        if (($reply[$offer]??'')==='ok') {
+            $st['stock_last_sent'][$art][$target]=$attempt;
+            $results[$offer]='accepted';
+        }
+    }
+    // Acknowledgements stay in stock_dispatch until an independent read matches the current target.
+    foreach ($quantities + $reconciled as $offer => $qty) {
+        if (($results[$offer] ?? '') !== 'ok') continue;
+        $art = $articlesByOffer[$offer];
+        $record = $st['stock_dispatch'][$art][$target] ?? null;
+        if ($record !== null && (($record['scope'] ?? '') !== $scope || ($record['offer'] ?? '') !== (string)$offer)) {
+            $results[$offer] = 'Защитный ноль подтверждён для текущего склада. Прежняя отправка не сверена.';
+            continue;
+        }
+        if (isset($previousOnly[$offer])) $results[$offer]='accepted';
+        unset($st['stock_dispatch'][$art][$target]);
+        if (empty($st['stock_dispatch'][$art])) unset($st['stock_dispatch'][$art]);
+    }
+    return $results;
+};
+publication_worker_deadline(null);
+$stockTime=['ozon'=>24.0,'avito'=>24.0,'ym'=>12.0];
+foreach ($stockRounds as $round) {
+    foreach ($round as $target => $offers) {
+        if (microtime(true) >= $stockDeadline) break 2;
+        $articlesByOffer = [];
+        foreach ($offers as $offer => $articles) {
+            if (count($articles) === 1) $articlesByOffer[$offer] = $articles[0];
+        }
+        $quantities = [];
+        $publicationMarket = [];
+        $publicationOzon = [];
+        $deferred = [];
+        $batchRevisions = $batchQty = $currentRevisions = [];
+        $stockError = null;
+        if ($warehouse && $articlesByOffer) {
+            try {
+                [$batchRevisions, $batchQty] = warehouse_catalog_stock_snapshot($warehouse,array_values($articlesByOffer),false,true);
+                $currentRevisions = warehouse_catalog_sync_revisions($warehouse);
+            } catch (Throwable $error) {
+                $stockError = 'Остаток склада недоступен: ' . $error->getMessage();
+            }
+        }
+        foreach ($articlesByOffer as $offer => $art) {
+            $batchRevision = $batchRevisions[$art] ?? null;
+            if ($stockError !== null) $deferred[$offer] = $stockError;
+            elseif ($batchRevision !== ($currentRevisions[$art] ?? null) || ($batchRevision === null && isset($managed[$art]))) {
+                $deferred[$offer] = 'Ревизия склада изменилась, остаток отложен.';
+            } elseif ($batchRevision === null && publication_managed($map[$art], $target)) {
+                $deferred[$offer] = 'Актуальный остаток для допуска недоступен.';
+            } else {
+                $legacy = (int)($qtyState[$art] ?? $map[$art]['qty'] ?? 0);
+                $physical = $batchQty[$art] ?? null;
+                $stockConflict = $batchRevision === null && $physical !== null && $physical !== $legacy;
+                $available = $batchRevision !== null ? ($physical ?? 0) : min($physical ?? $legacy,$legacy);
+                $part = $map[$art];
+                $decision = publication_sale_quantity($part, $target, $available, (string)$art);
+                if ($decision > 0 && isset($ozonReviewHolds[$art])) {
+                    $deferred[$offer] = 'Ozon · Сначала сверьте заказ и прежнее списание.';
+                }
+                elseif ($decision === null || ($decision > 0 && (isset($aliasHolds[$art]) || isset($avitoPositiveHold[$art]) || $stockConflict)) ||
+                    ($decision > 1 && isset($avitoPilot[$art]))) {
+                    $deferred[$offer] = 'hold';
+                }
+                elseif ($target === 'avito' && $decision > 0 && $feedExpected && !$feedVerified) $deferred[$offer] = 'hold';
+                elseif (isset($part['revision_routes'][$target])) $quantities[$offer]=$decision;
+                elseif ($target === 'ym' && publication_managed($part, 'ym')) {
+                    if (publication_market_scope_matches($part, $marketScope)) $publicationMarket[$offer] = $decision;
+                    else $deferred[$offer] = 'Склад Маркета не подтверждён или изменился.';
+                } elseif ($target === 'ozon' && $decision > 0 && publication_managed($part, 'ozon')) {
+                    if (isset($st['stock_dispatch'][$art]['ym'])) $deferred[$offer] = 'hold';
+                    elseif (publication_market_scope_matches($part, $marketScope)) $publicationOzon[$offer] = $decision;
+                    else $quantities[$offer] = 0;
+                } else $quantities[$offer] = $decision;
+            }
+        }
+        if (microtime(true) >= $stockDeadline) break 2;
+        if ($publicationOzon) {
+            $sameScope = publication_market_scope(cfg()) === $marketScope;
+            $quantities += $sameScope ? $publicationOzon : array_fill_keys(array_keys($publicationOzon), 0);
+        }
+        $results = $deferred;
+        if ($stockTime[$target]<1) continue;
+        $started=microtime(true);
+        publication_worker_deadline(min($stockDeadline,$started+min(10,$stockTime[$target])));
+        try {
+            foreach ([true, false] as $zeros) {
+                $select = static fn(int $qty): bool => ($qty === 0) === $zeros;
+                $results += $sendStocks($target, array_filter($quantities, $select), $articlesByOffer, $batchRevisions, false);
+                $results += $sendStocks($target, array_filter($publicationMarket, $select), $articlesByOffer, $batchRevisions, true);
+            }
+        } catch (Throwable $err) {
+            // The pre-send journal survives any timeout after dispatch. Never infer success.
+            $results+=array_fill_keys(array_keys($offers),'Нет ответа в окне обмена.');
+        } finally {
+            publication_worker_deadline(null);
+            $stockTime[$target]-=microtime(true)-$started;
+        }
+        $failed = [];
+        foreach ($offers as $offer => $articles) {
+            $result = count($articles) === 1
+                ? ($results[$offer] ?? '?') : 'Объявление привязано к нескольким артикулам.';
+            foreach ($articles as $art) {
+                if ($target !== 'ym' && $result !== 'ok' && $result !== 'accepted') {
+                    $st['stock_control_errors'][$art][$target] = match (true) {
+                        str_starts_with((string)$result,'Ozon · ')=>(string)$result,
+                        $result==='hold'=>'Передача приостановлена защитой.',
+                        count($articles)>1=>'Один ID у нескольких артикулов.',
+                        $result==='Неоднозначная связь с карточкой.'=>$result,
+                        $result==='Привязка или склад изменились. Нужна сверка.'=>$result,
+                        isset($st['stock_dispatch'][$art][$target])=>'Результат отправки не подтверждён.',
+                        default=>'Не пройдена проверка склада или привязки.',
+                    };
+                }
+                if ($result === 'hold') {
+                    // Сохраняем задачу, чтобы резерв следующего цикла мог закрыть неизвестную отправку нулём.
+                    continue;
+                }
+                $stockResults[$art][$target] = $result;
+                if ($result === 'accepted') {
+                    $retryStocks[$art][$target] = true;
+                } elseif ($result !== 'ok') {
+                    $failed[$art] = $result;
+                    $retryStocks[$art][$target] = true;
+                }
+                unset($pending[$art][$target]);
+                if (empty($pending[$art])) unset($pending[$art]);
+                $qty = $quantities[$offer] ?? $publicationMarket[$offer] ?? '-';
+                logline("STOCK $target $art -> $qty: $result");
+            }
+        }
+        if ($failed) {
+            $art = array_key_first($failed);
+            $count = count($failed);
+            $errors[] = "{$names[$target]}: осталось обновить $count, $art — {$failed[$art]}";
+        }
+    }
+}
+foreach ($retryStocks as $art => $targets) {
+    $pending[$art] = ($pending[$art] ?? []) + $targets;
+}
+$st['pending_stocks'] = $pending;
+jsave('state', $st);
+
+// ---------- файл автозагрузки: убираем детали с остатком 0, Avito снимает их объявления ----------
+$feedReady = false;
+$bindings = [];
+$avitoWaitingExpose = false;
+if ($avitoFirstWaitingGrant !== null) {
+    try {
+        $avitoFirstWaitingGrant = sale_admission_get($warehouse,$avitoFirstWaitingGrant['id']);
+        $avitoWaitingExpose = $avitoFirstWaitingGrant && !$avitoFirstWaitingGrant['closing'] &&
+            $avitoFirstWaitingGrant['remaining'] === 1 && ($avitoFirstOpenOrdersClear || $avitoPollComplete) &&
+            !$inboxAllocationPaused && !isset($aliasHolds[99041]) &&
+            sale_admission_waiting_avito_feed($avitoFirstWaitingGrant['proof']['pendingAvito'],$c,$map,$st,$now,true);
+    } catch (Throwable $e) { $errors[] = 'Не удалось сохранить подтверждённую строку Авито 99041.'; }
+    if (!$avitoWaitingExpose) {
+        $st[AVITO_FIRST_99041]['closedAt'] ??= $now;
+        jsave('state',$st);
+    }
+}
+if ($feedVerified) {
+    try {
+        $feedRevisions = $feedQty = [];
+        if ($warehouse) {
+            [$feedRevisions, $feedQty] = warehouse_catalog_stock_snapshot($warehouse,array_keys($feedArts),false,true);
+            if (array_diff_key(array_intersect_key($managed, $feedArts), $feedRevisions)) {
+                throw new RuntimeException('В SQLite отсутствуют подключённые артикулы.');
+            }
+        }
+        // A new source ID must first have an ERP map row; previously published IDs keep their existing behavior.
+        $zero = array_diff_key($feedIds, $publicAds, array_fill_keys($feedArts, true));
+        foreach ($map as $a => $mm0) {
+            if ((string)$a === '99041' && $avitoFirstScoped && isset($feedArts[$a])) {
+                if (!$avitoFirstExpose && !$avitoWaitingExpose && $avitoFirstContentProof === null) $zero[$feedArts[$a]] = true;
+                continue;
+            }
+            if (isset($admissionArticles[$a], $feedArts[$a])) {
+                $zero[$feedArts[$a]] = true;
+                continue;
+            }
+            if (isset($feedArts[$a]) && (isset($aliasHolds[$a]) || isset($ozonReviewHolds[$a]) || isset($avitoPositiveHold[$a])) && !isset($publicAds[$feedArts[$a]])) {
+                $zero[$feedArts[$a]] = true;
+                continue;
+            }
+            if (isset($avitoStockHolds[$a])) continue;
+            $q = array_key_exists((string)$a, $qtyState) ? (int)$qtyState[(string)$a] : (int)($mm0['qty'] ?? 1);
+            if (isset($feedRevisions[$a])) $q = $feedQty[$a] ?? 0;
+            elseif (isset($feedQty[$a],$feedArts[$a]) && $feedQty[$a] !== $q) {
+                $q = isset($publicAds[$feedArts[$a]]) ? min($q,$feedQty[$a]) : 0;
+            }
+            if (isset($mm0['revision_routes']['avito'],$feedArts[$a])) {
+                $q=publication_sale_quantity($mm0,'avito',$q,(string)$a)??0;
+            }
+            if (isset($feedArts[$a]) && ($q <= 0 || ($q > 1 && isset($avitoPilot[$a]) && !isset($publicAds[$feedArts[$a]])))) {
+                $zero[$feedArts[$a]] = true;
+            }
+        }
+        $checkFeedRevision = static function () use ($warehouse, $feedRevisions, $feedArts): void {
+            if ($warehouse && $feedRevisions !== array_intersect_key(warehouse_catalog_sync_revisions($warehouse), $feedArts)) {
+                throw new RuntimeException('Ревизия склада изменилась, публикация фида отложена.');
+            }
+        };
+        $feedOut = $feedXml;
+        if ($zero) {
+            foreach ($zero as $id => $_) $feedDocument->documentElement->removeChild($feedNodes[$id]);
+            $feedOut = str_starts_with(ltrim($feedXml), '<?xml')
+                ? $feedDocument->saveXML() : $feedDocument->saveXML($feedDocument->documentElement);
+        }
+        $count = count($feedIds) - count($zero);
+        if (is_string($feedOut) && $count >= 0.5 * count($feedIds)) {
+            if ($feedOut !== $feedCur) {
+                $tmp = $feedDst . '.tmp';
+                $staged = file_put_contents($tmp, $feedOut) === strlen($feedOut);
+                if ($staged) {
+                    $publishFeed = static function () use ($checkFeedRevision,$tmp,$feedDst,$warehouse,$avitoFirstExpose,
+                        $avitoFirst,$avitoFirstOpened,$now,$feedNodes,$feedSrc,$feedXml,&$st,$avitoFirstContentProof,$map,
+                        $avitoWaitingExpose,$avitoFirstWaitingGrant): bool {
+                        $checkFeedRevision();
+                        if ($avitoWaitingExpose) {
+                            $row = sale_admission_get($warehouse,$avitoFirstWaitingGrant['id']);
+                            if (!$row || $row['closing'] || $row['remaining'] !== 1 ||
+                                file_get_contents($feedSrc) !== $feedXml ||
+                                !sale_admission_waiting_avito_feed($row['proof']['pendingAvito'],cfg(),$map,$st,$now,true)) {
+                                throw new RuntimeException('Общая единица или ожидающая строка Авито 99041 изменилась.');
+                            }
+                        }
+                        if ($avitoFirstContentProof !== null &&
+                            (file_get_contents($feedSrc) !== $feedXml ||
+                            !sale_admission_early_avito_feed_verified($avitoFirstContentProof,cfg(),$map))) {
+                            throw new RuntimeException('Подтверждённая контентная строка Авито 99041 изменилась.');
+                        }
+                        if ($avitoFirstExpose && (!avito_first_99041_unit($warehouse,$avitoFirst['proof']) ||
+                            !isset($feedNodes[99041]) || !avito_first_99041_ad_matches($feedNodes[99041],$avitoFirst['proof']) ||
+                            file_get_contents($feedSrc) !== $feedXml ||
+                            (cfg()[AVITO_FIRST_99041] ?? null) !== $avitoFirst['proof'])) {
+                            throw new RuntimeException('Условия первой публикации 99041 изменились.');
+                        }
+                        if ($avitoFirstExpose && !$avitoFirstOpened) {
+                            $st[AVITO_FIRST_99041] = ['proof'=>$avitoFirst['proof'],'openedAt'=>$now];
+                            jsave('state',$st);
+                        }
+                        if (!rename($tmp,$feedDst)) return false;
+                        if ($avitoFirstExpose && !isset($st[AVITO_FIRST_99041]['publishedAt'])) {
+                            $st[AVITO_FIRST_99041]['publishedAt'] = $now;
+                            jsave('state',$st);
+                        }
+                        return true;
+                    };
+                    try {
+                        // Reserve the SQLite writer only for the final check and local rename.
+                        $feedReady = $warehouse ? stock_transaction($warehouse, $publishFeed) : $publishFeed();
+                    } finally {
+                        if (is_file($tmp)) unlink($tmp);
+                    }
+                }
+                if ($feedReady) logline('FEED avito.xml обновлён, объявлений ' . $count);
+                else $errors[] = 'не удалось записать avito.xml';
+            } else {
+                $checkFeedRevision();
+                $feedReady = true;
+            }
+        } else $errors[] = 'файл автозагрузки: подозрительный результат, не записываю';
+    } catch (Throwable $e) { $errors[] = 'файл автозагрузки: ' . $e->getMessage(); }
+
+    // номера объявлений Avito для деталей из файла (нужны, чтобы видеть продажи на Avito)
+    if (!empty($c['avito_id'])) {
+        try {
+            $need = [];
+            foreach ($feedArts as $art => $id) {
+                if ((string)$art === '99041' && $avitoFirstScoped) continue;
+                if (empty($map[$art]['avito']) && !isset($map[$art]['revision_routes']['avito'])) $need[$id][] = $art;
+            }
+            $need = array_slice($need, 0, 300, true);
+            $got = 0;
+            $bindings = avito_feed_bindings(array_keys($need));
+            $storedLinks=jload('listing-bindings',[]);
+            $avitoOwners=stock_control_owners($map,$storedLinks)['avito']??[];
+            foreach ($bindings as $id => $avitoId) {
+                if (count($need[$id]??[])!==1) continue;
+                foreach ($need[$id] ?? [] as $art) {
+                    if ((string)$id!==(string)$art ||
+                        stock_control_identity_error('avito',$avitoId,$map[$art]??[],$storedLinks[$art]??[]) ||
+                        array_diff(array_map('strval',array_keys($avitoOwners[$avitoId]??[])),[(string)$art])) continue;
+                    $map[$art]['avito'] = $avitoId;
+                    $got++;
+                }
+            }
+            if ($got) { jsave('map', $map); logline("MAP номера Avito: +$got"); }
+        } catch (Throwable $e) { $errors[] = 'номера Avito: ' . $e->getMessage(); }
+    }
+}
+if (!$feedReady && $avitoFirstContentProof === null && isset($st[AVITO_FIRST_99041]['closedAt'])) {
+    try { avito_first_99041_remove($feedDst,$st[AVITO_FIRST_99041]['proof']); }
+    catch (Throwable $e) { $errors[] = 'Не удалось закрыть XML 99041: '.$e->getMessage(); }
+}
+
+// Listing status is advisory. Finish protective stock writes before consulting it.
+$freshAvitoActive = null;
+if (!empty($c['avito_id'])) {
+    try {
+        $active = array_flip(avito_active_ids());
+        $prev = $st['avito_active'] ?? null;
+        if (is_array($prev) && count($prev) >= 20 && count($active) < count($prev) * 0.8) {
+            throw new RuntimeException('Avito вернул подозрительно мало активных объявлений (' . count($active) . ' вместо ~' . count($prev) . '), проверку пропустил');
+        }
+        if (is_array($prev) && !$first) {
+            $old = null;
+            foreach ($prev as $id) {
+                if (isset($active[$id]) || !isset($byAvito[$id])) continue;
+                $art = $byAvito[$id];
+                // Нулевой остаток может снять объявление без продажи на Авито.
+                if ((int)($st['qty'][$art] ?? $map[$art]['qty'] ?? 1) <= 0) continue;
+                $old ??= array_flip(avito_ids_by_status('old'));
+                if (isset($old[$id])) $notes[] = "⏳ Avito: истёк срок объявления $art ({$map[$art]['name']}). Проверьте его статус в кабинете.";
+            }
+        }
+        $st['avito_active'] = array_keys($active);
+        $freshAvitoActive = $active;
+    } catch (Throwable $e) { $errors[] = 'Avito: ' . $e->getMessage(); }
+}
+
+// Проверяем новые нулевые остатки по фактической привязке и результату импорта.
+$archiveStatus = [];
+if ($archiveWatch && !empty($c['avito_id']) && ($feedReady || !$feedExpected)) {
+    $needBinding = [];
+    foreach ($archiveWatch as $art => &$watch) {
+        $listing = (string)($map[$art]['avito'] ?? '');
+        $feedId = $feedArts[$art] ?? '';
+        if (($watch['listing'] ?? null) !== $listing || ($watch['feed'] ?? null) !== $feedId) {
+            $watch = ['listing' => $listing, 'feed' => $feedId];
+        }
+        if ($feedId === '') {
+            $watch['linked'] = false;
+        } else {
+            if ($feedReady) $watch['excluded_at'] ??= time();
+            if ($listing !== '' && !array_key_exists('linked', $watch)) $needBinding[$feedId][] = $art;
+        }
+    }
+    unset($watch);
+    try {
+        $missing = array_diff_key($needBinding, $bindings);
+        $bindings += avito_feed_bindings(array_keys($missing),true);
+        foreach ($needBinding as $feedId => $arts) {
+            foreach ($arts as $art) {
+                $archiveWatch[$art]['linked'] = ($bindings[$feedId] ?? '') === $archiveWatch[$art]['listing'];
+            }
+        }
+    } catch (Throwable $e) { $errors[] = $e->getMessage(); }
+
+    $awaitImport = [];
+    foreach ($archiveWatch as $art => &$watch) {
+        $listing = $watch['listing'];
+        $linked = $watch['linked'] ?? null;
+        if ($listing === '' || $linked === null) {
+            $archiveStatus[$art] = 'binding_pending';
+            continue;
+        }
+        if ($linked && empty($watch['import_seen'])) {
+            $archiveStatus[$art] = isset($watch['excluded_at']) ? 'import_pending' : 'feed_pending';
+            if (isset($watch['excluded_at'])) $awaitImport[$art] = $watch['excluded_at'];
+            continue;
+        }
+        if ($freshAvitoActive === null) {
+            $archiveStatus[$art] = 'status_pending';
+            continue;
+        }
+        if (!isset($freshAvitoActive[$listing])) {
+            $archiveStatus[$art] = 'inactive';
+            unset($archiveWatch[$art]);
+            continue;
+        }
+        $archiveStatus[$art] = $linked ? 'still_active' : 'manual';
+        if (!empty($watch['notified'])) continue;
+        $reason = $linked ? 'объявление активно после завершённого импорта' : 'Avito не подтвердил привязку к файлу';
+        $message = "⚠️ Avito $art: $reason. Снимите с публикации вручную: https://www-avito-ru.invalid/$listing";
+        if (tg(h($message))) {
+            $watch['notified'] = true;
+            $st['avito_archive_watch'] = $archiveWatch;
+            jsave('state', $st);
+            logline('AVITO ARCHIVE ' . $message);
+        }
+    }
+    unset($watch);
+    if ($awaitImport) {
+        try {
+            $started = avito_completed_import_start();
+            foreach ($awaitImport as $art => $excludedAt) {
+                // Следующий опрос активных объявлений произойдёт уже после ответа об окончании импорта.
+                if ($started > $excludedAt) $archiveWatch[$art]['import_seen'] = true;
+            }
+        } catch (Throwable $e) { $errors[] = $e->getMessage(); }
+    }
+}
+$st['avito_archive_watch'] = $archiveWatch;
+jsave('state', $st);
+
+$unlogged = [];
+foreach ($st['pending_events'] as $sale) {
+    if ($sale['t'] === 'order_notice') {
+        $notice = $sale['tg'] ?? null;
+        if (is_array($notice) && isset($notice['platform'], $notice['order'], $notice['state'], $notice['text'])) {
+            tg_notice_enqueue($st['tg_notices'], (string)$notice['platform'], (string)$notice['order'],
+                (string)$notice['state'], (string)$notice['text']);
+        } else {
+            $unlogged[] = $sale;
+        }
+        continue;
+    }
+    if ($sale['t'] !== 'sale') {
+        try { ev_add($sale); } catch (Throwable $e) { $unlogged[] = $sale; $errors[] = $e->getMessage(); continue; }
+        if ($sale['t'] === 'stock_order') $syncCrashPoint('after-report');
+        continue;
+    }
+    ['art' => $art, 'n' => $n, 'pl' => $pl, 'ref' => $ref, 'left' => $left, 'name' => $name] = $sale;
+    $res = array_intersect_key($stockResults[$art] ?? [], array_fill_keys($sale['targets'], true));
+    $lines = [];
+    foreach ($res as $target => $result) {
+        if ($result === 'accepted') {
+            $lines[] = $names[$target] . ': передано, ждём фактический остаток.';
+            continue;
+        }
+        $lines[] = ($result === 'ok' ? '✅ ' : '⚠️ ') . $names[$target] . ': ' .
+            ($result === 'ok' ? 'остаток ' . $qtyState[$art] : $result . ' (в очереди на повтор)');
+    }
+    $avManual = false;
+    if ($qtyState[$art] === 0) {
+        $status = $archiveStatus[$art] ?? '';
+        $avManual = in_array($status, ['manual', 'still_active'], true);
+        $avitoLine = match ($status) {
+            'manual' => 'Avito: у объявления нет подтверждённой привязки к автозагрузке.',
+            'import_pending' => 'Avito: привязка подтверждена, проверим объявление после импорта.',
+            'feed_pending' => 'Avito: ждём обновления файла автозагрузки.',
+            'status_pending' => 'Avito: ждём свежего статуса объявления.',
+            'inactive' => 'Avito: объявление вне списка активных.',
+            'still_active' => 'Avito: объявление активно после завершённого импорта.',
+            default => $sale['avito'] !== '' || isset($feedArts[$art]) ? 'Avito: привязка и статус на проверке.' : '',
+        };
+        if (empty($c['avito_id']) && $sale['avito'] !== '' && $pl !== 'avito') {
+            $avManual = !isset($feedArts[$art]);
+            $avitoLine = $avManual ? "Avito: снимите объявление вручную: https://www-avito-ru.invalid/{$sale['avito']}" :
+                'Avito: снятие объявления нужно проверить в кабинете.';
+        }
+        if ($avitoLine !== '') {
+            $lines[] = $avitoLine;
+        }
+    }
+    $entry = $sale;
+    unset($entry['targets']);
+    try {
+        ev_add($entry + ['res' => $res, 'avito_manual' => $avManual]);
+    } catch (Throwable $e) {
+        $unlogged[] = $sale;
+        $errors[] = $e->getMessage();
+        continue;
+    }
+    $syncCrashPoint('after-report');
+    tg_notice_enqueue($st['tg_notices'], (string)$pl, (string)$ref, 'sale:' . $art,
+        "🛒 <b>Продано на {$names[$pl]}</b>: " . h($art) . ' · ' . h($name) . " ×$n\n"
+        . "Осталось после заказа: $left шт.\n" . h(implode("\n", $lines)));
+    logline("SALE $art x$n on $pl ($ref) -> left $left; " . json_encode($res, JSON_UNESCAPED_UNICODE));
+}
+$st['pending_events'] = $unlogged;
+$st['tg_notices'] = tg_notice_trim($st['tg_notices']);
+tg_notice_settle($st['tg_notices']);
+jsave('state', $st);
+$syncCrashPoint('after-enqueue');
+if (!empty($c['tg_token']) && !empty($c['tg_chat'])) {
+    tg_notice_dispatch($st['tg_notices'], $now, static fn(array $item): array => tg_deliver((string)$item['text']),
+        TG_NOTICE_RETRY_SECONDS, static function () use (&$st, $syncCrashPoint): void {
+            jsave('state', $st);
+            $syncCrashPoint('after-deliver');
+        }, static function () use (&$st): void {
+            jsave('state', $st);
+        });
+}
+
+foreach ($notes as $n) { tg(h($n)); logline('NOTE ' . $n); }
+if ($errors) {
+    logline('ERR ' . implode(' | ', $errors));
+    // об ошибках пишем не чаще раза в 2 часа
+    if (($st['err_sent'] ?? 0) < $now - 7200) { tg("⚠️ Синхронизация: ошибка\n" . h(implode("\n", $errors))); $st['err_sent'] = $now; }
+}
+
+if ($inboxPolled && microtime(true) < $inboxWorkUntil) {
+    try { order_inbox_outage_step($warehouse, $inboxPolled, $managed, $map, $now, $historicalOffers); }
+    catch (Throwable $e) { logline('GAP: невозможно прочитать или сохранить прогресс.'); }
+}
+
+/* ---------- утренняя сводка «что упаковать» (с 9:00 МСК, раз в день) ---------- */
+$today = date('Y-m-d');
+if ((int)date('G') >= 9 && !empty($c['tg_token']) && !empty($c['tg_chat']) &&
+    ($st['digest'] ?? '') !== $today && ($st['digest_attempt'] ?? '') !== $today) {
+    $st['digest_attempt'] = $today;
+    jsave('state', $st);
+    $lines = []; $derr = [];
+    if (!empty($c['ozon_client'])) {
+        try {
+            foreach (ozon_postings(gmdate('Y-m-d\TH:i:s\Z', $now - 14 * 86400), gmdate('Y-m-d\TH:i:s\Z', $now + 60)) as $p) {
+                if (!in_array($p['status'], ['awaiting_packaging', 'awaiting_deliver'], true)) continue;
+                $lines[] = [($p['ship'] ?: '9999'), '• Ozon ' . $p['id'] . ($p['status'] === 'awaiting_deliver' ? ' (собран)' : '') . ' — ' . items_line($p['items']) . ($p['ship'] ? ' · до ' . shipfmt($p['ship']) : '')];
+            }
+        } catch (Throwable $e) { $derr[] = 'Ozon: ' . $e->getMessage(); }
+    }
+    if (!empty($c['ym_key'])) {
+        try {
+            foreach (ym_orders(gmdate('Y-m-d\TH:i:s\Z', $now - 14 * 86400), ['PROCESSING']) as $o) {
+                $lines[] = [($o['ship'] ?: '9999'), '• Я.Маркет ' . $o['id'] . ' — ' . items_line($o['items']) . ($o['ship'] ? ' · до ' . shipfmt($o['ship']) : '')];
+            }
+        } catch (Throwable $e) { $derr[] = 'Я.Маркет: ' . $e->getMessage(); }
+    }
+    usort($lines, fn($a, $b) => strcmp($a[0], $b[0]));
+    $txt = "☀️ <b>Сводка на " . date('d.m') . "</b>\n";
+    $txt .= $lines ? "Упаковать и отгрузить (" . count($lines) . "):\n" . h(implode("\n", array_column($lines, 1))) : "Заказов к отгрузке на Ozon и Я.Маркете нет.";
+    $txt .= "\nНапоминание: отгрузка до 12:00. Заказы Авито Доставки смотрите в приложении Авито.";
+    if ($derr) $txt .= "\n⚠️ " . h(implode('; ', $derr));
+    try {
+        $txt .= order_inbox_digest($warehouse);
+    } catch (Throwable) {
+        logline('GAP: сводка очереди недоступна.');
+    }
+    if (tg($txt)) $st['digest'] = $today;
+}
+
+$st['last_exchange_ok'] = $errors ? ($st['last_exchange_ok'] ?? 0) : $now;
+jsave('state', $st);
+if (!$dry) {
+    $publicationErrors=[];
+    try {
+        require_once __DIR__.'/batch-publish.php';
+        $nowForPublication = microtime(true);
+        $requestStarted = (float)($_SERVER['REQUEST_TIME_FLOAT'] ?? $nowForPublication);
+        publication_resume_owner_batches($warehouse,min($nowForPublication+12,$requestStarted+230));
+    } catch (Throwable $e) {
+        $publicationErrors['ozon']='Ошибка очереди карточек Ozon.';
+        logline('ERR очередь карточек Ozon: '.$e->getMessage());
+    }
+    if ($warehouse && warehouse_catalog_has_table($warehouse,'revision_channel_jobs')) {
+        try {
+            require_once __DIR__.'/revision-channels-worker.php';
+            $until=min(microtime(true)+18,$requestStarted+220);
+            publication_worker_deadline($until);
+            revision_channel_work($warehouse,$c,$map,$until);
+        } catch (Throwable $e) {
+            $publicationErrors['revision']='Ошибка сверки публикаций после ревизии.';
+            logline('ERR сверка публикаций после ревизии: '.$e->getMessage());
+        }
+        finally { publication_worker_deadline(null); }
+    }
+    // Publication workers may have touched the state. Do not overwrite their newer jobs.
+    $endState=jload('state',null);
+    if (!is_array($endState)) throw new RuntimeException('После публикации не читается состояние обмена.');
+    $endState['publication_errors']=$publicationErrors;
+    $until=min(microtime(true)+18,$requestStarted+230);
+    try {
+        publication_worker_deadline($until);
+        $queue=stock_control_refresh($warehouse,$endState,$c,jload('map',[]),$until,$stockFacts);
+        if ($queue['failed'] || $queue['stuck']) $errors[]='В очереди есть ошибки или зависшие операции.';
+        $endState['stock_control_at']=time();
+        unset($endState['stock_control_failed']);
+    } catch (Throwable $e) {
+        $errors[]='Не построена сверка остатков.';
+        $endState['stock_control_failed']=time();
+        logline('ERR stock-control '.get_class($e).' '.$e->getLine());
+    } finally { publication_worker_deadline(null); }
+    if (!$errors && !$publicationErrors && empty($queue['pending'])) $endState['last_ok']=$now;
+    jsave('state',$endState);
+}
+echo "ok events=" . count($events) . " errors=" . count($errors) . "\n";

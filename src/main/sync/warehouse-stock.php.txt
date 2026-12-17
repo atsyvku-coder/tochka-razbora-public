@@ -1,0 +1,445 @@
+<?php
+declare(strict_types=1);
+
+function sync_warehouse_db(): ?PDO {
+    if (!defined('DOCROOT')) define('DOCROOT', dirname(__DIR__));
+    require_once dirname(__DIR__) . '/app/lib.php';
+    if (!is_file(data_root() . '/stock-data/stock.sqlite')) return null;
+    require_once data_root() . '/stock-data/stock.php';
+    return stock_db();
+}
+
+function sync_warehouse_articles(): array {
+    $db = sync_warehouse_db();
+    return ($db ? warehouse_catalog_sync_revisions($db) : []) + (jload('state')['warehouse_revisions'] ?? []);
+}
+
+function sync_warehouse_managed(string $art): bool {
+    return isset(sync_warehouse_articles()[$art]);
+}
+
+function sync_avito_reserve_revision(array $state, string $art, string $listing, string $revision, string $signature): ?string {
+    if (($state['avito_orders'] ?? '') !== 'access_denied' ||
+        ($state['avito_stock_seen'][$art] ?? null) !== ['listing' => $listing, 'qty' => 1] ||
+        (int)($state['qty'][$art] ?? -1) !== 1 ||
+        !empty($state['pending_stocks'][$art]['avito']) ||
+        ($state['warehouse_revisions'][$art] ?? '') !== $signature) return null;
+    return $revision;
+}
+
+/** Reserve a single unit from the stock signal without inventing a marketplace order. */
+function sync_avito_stock_hold(PDO $db, string $art, string $listing, ?int $available, ?string $reserveRevision): string {
+    return stock_transaction($db, static function () use ($db, $art, $listing, $available, $reserveRevision): string {
+        $parts = warehouse_catalog_article_rows($db, $art);
+        if (count($parts) !== 1) return 'none';
+        $id = (string)array_key_first($parts);
+        $part = $parts[$id];
+        if (($part['status'] ?? '') === 'reserved' && (string)($part['avitoStockHold'] ?? '') === $listing) {
+            if ($available !== 1 || !empty($part['stockOrderId']) || !empty($part['dealId'])) return 'held';
+            $released = stock_clear_sale($part);
+            $released['status'] = stock_back_status($part);
+            stock_save_part($db, $id, $part, $released, 'Авито: остаток');
+            return 'released';
+        }
+        if ($available !== 0 || warehouse_catalog_available($part) !== 1 || $reserveRevision === null ||
+            (warehouse_catalog_sync_revisions($db)[$art] ?? null) !== $reserveRevision) return 'none';
+        stock_change_units($db, $id, $part, 1, [
+            'status' => 'reserved', 'prevStatus' => stock_back_status($part), 'reservedAt' => stock_movement_today(),
+            'channel' => 'Авито', 'avitoStockHold' => $listing,
+        ], 'Авито: остаток');
+        return 'reserved';
+    });
+}
+
+function sync_warehouse_open_orders(PDO $db, string $platform, ?array &$quantities = null): array {
+    $query = $db->prepare("SELECT data FROM docs WHERE collection='stockOrders' AND json_extract(data,'$.platform')=?
+        AND json_extract(data,'$.state') IN ('reserved','shipped')");
+    $query->execute([$platform]);
+    $orders = [];
+    foreach ($query->fetchAll(PDO::FETCH_COLUMN) as $raw) {
+        $line = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+        $orders[$line['ref']] = $line['created'] ?? '';
+        if ($quantities !== null && !empty($line['partIds'])) {
+            $quantities[$line['ref']][$line['art']] = $line['qty'];
+        }
+    }
+    return $orders;
+}
+
+function sync_warehouse_order_prefix(string $platform, string $reference): string {
+    return 'order-' . substr(hash('sha256', $platform . "\0" . $reference), 0, 48) . '-';
+}
+
+function sync_order_state(string $platform, array $order): ?string {
+    $status = $order['status'];
+    if ($platform === 'ym' && $status === 'PROCESSING' && ($order['substatus'] ?? '') === 'SHIPPED') return 'shipped';
+    return match ($platform . ':' . $status) {
+        'ozon:awaiting_packaging', 'ozon:awaiting_deliver',
+        'ym:PROCESSING', 'ym:RESERVED', 'ym:PENDING', 'ym:UNPAID',
+        'avito:on_confirmation', 'avito:ready_to_ship' => 'reserved',
+        'ozon:delivering', 'ozon:driver_pickup', 'ozon:sent_by_seller', 'ozon:acceptance_in_progress',
+        'ym:DELIVERY', 'ym:PICKUP', 'avito:in_transit' => 'shipped',
+        'ozon:delivered', 'ym:DELIVERED', 'ym:PARTIALLY_DELIVERED', 'avito:delivered' => 'sold',
+        'ozon:cancelled', 'ozon:canceled', 'ym:CANCELLED', 'ym:CANCELLED_BEFORE_PROCESSING',
+        'ym:CANCELLED_IN_PROCESSING', 'ym:REJECTED', 'avito:canceled', 'avito:cancelled' => 'cancelled',
+        'ym:CANCELLED_IN_DELIVERY', 'ym:RETURNED', 'avito:on_return', 'avito:returned' => 'returning',
+        'ym:PARTIALLY_RETURNED' => 'partial-return',
+        default => null,
+    };
+}
+
+function sync_cancel_before_shipping(string $platform, array $order): bool {
+    return match ($platform) {
+        'ozon' => ($order['cancelledAfterShip'] ?? null) === false,
+        'ym' => in_array($order['status'], ['CANCELLED_BEFORE_PROCESSING', 'CANCELLED_IN_PROCESSING'], true) ||
+            in_array($order['substatus'] ?? '', ['RESERVATION_EXPIRED', 'USER_NOT_PAID', 'RESERVATION_FAILED',
+                'PENDING_EXPIRED', 'SHOP_PENDING_CANCELLED', 'PENDING_CANCELLED', 'PROCESSING_EXPIRED'], true),
+        default => false,
+    };
+}
+
+function sync_avito_manual_evidence(PDO $db, array $order, array $items): array {
+    $references = array_values(array_unique(array_filter([(string)($order['id'] ?? ''), (string)($order['displayId'] ?? '')],
+        static fn(string $id): bool => preg_match('/^[0-9]{8,32}$/D', $id) === 1)));
+    if (!$items || !$references) return [];
+    $targets = $items;
+    $prefix = sync_warehouse_order_prefix('avito', (string)($order['id'] ?? ''));
+    foreach (array_keys($items) as $article) {
+        $native = warehouse_catalog_document($db, 'stockOrders', $prefix . hash('sha256', (string)$article));
+        if (!empty($native['partIds'])) unset($targets[$article]);
+    }
+    if (!$targets) return [];
+
+    $orders = $db->prepare("SELECT data FROM docs WHERE collection='parts'
+        AND (instr(data,?)>0 OR instr(data,?)>0)");
+    $orders->execute([$references[0], $references[1] ?? $references[0]]);
+    $matched = $review = [];
+    foreach ($orders->fetchAll(PDO::FETCH_COLUMN) as $raw) {
+        $part = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+        $note = trim((string)($part['saleNote'] ?? ''));
+        if (!empty($part['stockOrderId']) || !array_intersect($references, stock_avito_note_references($note))) continue;
+        $article = (string)($part['art'] ?? '');
+        if (!isset($items[$article])) return array_fill_keys(array_keys($targets), 'manual_sale_review');
+        if (!isset($targets[$article])) continue;
+        if (in_array(mb_strtolower(trim((string)($part['channel'] ?? ''))), ['авито','avito'], true) &&
+            ($part['status'] ?? '') === 'sold' && !empty($part['soldAt']) && empty($part['dealId']) &&
+            in_array(stock_avito_order_number($note), $references, true)) {
+            $matched[$article] = ($matched[$article] ?? 0) + warehouse_catalog_units($part);
+        } else {
+            $review[$article] = 'manual_sale_review';
+        }
+    }
+
+    $created = strtotime((string)($order['created'] ?? ''));
+    $orderDate = $created === false ? '' : date('Y-m-d', $created);
+    foreach ($targets as $article => $qty) {
+        if (isset($review[$article])) continue;
+        if (isset($matched[$article])) {
+            $review[$article] = $qty > 0 && $matched[$article] === $qty ? 'manual_sale_applied' : 'manual_sale_review';
+            continue;
+        }
+        foreach (warehouse_catalog_article_rows($db, (string)$article) as $part) {
+            if (!empty($part['stockOrderId']) || !in_array($part['status'] ?? '', ['sold','reserved','returning'], true) ||
+                !in_array(mb_strtolower(trim((string)($part['channel'] ?? ''))), ['авито','avito'], true)) continue;
+            $movementDate = (string)(($part['soldAt'] ?? '') ?: ($part['reservedAt'] ?? ''));
+            if (($orderDate === '' || $movementDate === '' || $movementDate >= $orderDate) &&
+                stock_avito_order_number((string)($part['saleNote'] ?? '')) === null) {
+                $review[$article] = 'manual_sale_review';
+                break;
+            }
+        }
+    }
+    return $review;
+}
+
+/** An Avito historical replay may only progress lines that already own warehouse units. */
+function sync_warehouse_orders(PDO $db, array $managed, string $platform, array $order, bool|array $existingOnly,
+                               bool $requireReservedUnit = false, array $conflictPilot = []): array {
+    if (!$managed || ($order['id'] ?? '') === '') return [];
+    $phase = sync_order_state($platform, $order);
+    if ($phase === null) return [];
+    $items = [];
+    foreach ($order['items'] as [$art, $quantity]) {
+        if (isset($managed[$art]) && $quantity > 0) $items[$art] = ($items[$art] ?? 0) + $quantity;
+    }
+    $terminal = in_array($phase, ['cancelled', 'returning', 'partial-return'], true);
+    if (!$items && !$terminal) return [];
+    return stock_transaction($db, static function () use ($db, $managed, $items, $platform, $order, $phase, $terminal,
+        $existingOnly, $requireReservedUnit, $conflictPilot): array {
+        $ref = (string)$order['id'];
+        $prefix = sync_warehouse_order_prefix($platform, $ref);
+        $query = $db->prepare("SELECT data FROM docs WHERE collection='stockOrders' AND id >= ? AND id < ?");
+        $query->execute([$prefix, substr($prefix, 0, -1) . '.']);
+        $existing = [];
+        foreach ($query->fetchAll(PDO::FETCH_COLUMN) as $raw) {
+            $line = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+            if (isset($managed[$line['art']])) $existing[$line['art']] = $line;
+        }
+        if ($terminal) {
+            foreach ($existing as $art => $line) {
+                if ($phase === 'cancelled' || !isset($items[$art])) $items[$art] = $line['qty'];
+            }
+        }
+        if ($existingOnly === true) $items = array_intersect_key($items, $existing);
+        elseif ($existingOnly) $items = array_diff_key($items, array_diff_key($existingOnly, $existing));
+        if ($platform === 'avito') {
+            $items = array_filter($items,static fn(string|int $art): bool =>
+                (!$requireReservedUnit && $existingOnly !== true && empty($existingOnly[$art])) ||
+                !empty($existing[$art]['partIds']),ARRAY_FILTER_USE_KEY);
+            $items = array_diff_key($items, sync_avito_manual_evidence($db, $order, $order['avitoArticles'] ?? $items));
+        }
+        $changes = [];
+        foreach ($items as $art => $quantity) {
+            $id = $prefix . hash('sha256', (string)$art);
+            $line = $existing[$art] ?? [
+                'platform' => $platform, 'order' => (string)($order['displayId'] ?? $ref), 'ref' => $ref,
+                'created' => (string)($order['created'] ?? ''), 'art' => (string)$art, 'qty' => $quantity,
+                'state' => '', 'partIds' => [], 'error' => '',
+            ];
+            $next = null;
+            $firstParts = [];
+            $ordinary = $platform === 'avito' && isset($order['avitoOperationalSince'],$order['avitoOperationalArticles'][$art]);
+            if ($platform === 'avito' && !$ordinary && isset($order['avitoPilotArticles']) && !$line['partIds']) {
+                if (!isset($order['avitoPilotArticles'][$art])) continue;
+                $available = warehouse_catalog_article_quantity($db, (string)$art);
+                $first = $order['avito_first_positive_99041'] ?? null;
+                if ((string)$art === '99041' && is_array($first)) {
+                    $at = order_inbox_timestamp($line['created']);
+                    if ($quantity === 1 && !$terminal && !$requireReservedUnit && $at !== null &&
+                        $at >= $first['openedAt'] && $order['avitoPilotArticles'][$art] === $first['listing']) {
+                        $firstParts = avito_first_99041_unit($db,$first['proof']);
+                    }
+                    // This narrow route must never fall back to another free unit.
+                    $available = $firstParts ? 1 : 0;
+                }
+                if ($quantity !== 1 || $available !== 1) {
+                    $sharedHeld = false;
+                    if ($quantity === 1 && $available === 0 && !$terminal && !$requireReservedUnit && isset($conflictPilot[$art]) &&
+                        $line['qty'] === 1) {
+                        $listing = (string)$order['avitoPilotArticles'][$art];
+                        $grant = sale_admission_order($db, $line);
+                        if ($grant === null) {
+                            $next = sync_warehouse_pilot_conflict($db, $id, $line, warehouse_catalog_article_rows($db, (string)$art), $conflictPilot[$art]);
+                        } elseif ($grant === []) {
+                            $next = sync_warehouse_shared_conflict($db,$id,$line,$conflictPilot[$art],$listing);
+                        } else {
+                            // Count the exact authorized held unit, without relaxing ordinary Avito availability.
+                            $sharedHeld = sale_admission_is_shared($grant) && ($grant['routes']['avito']['offerId'] ?? null) === $listing &&
+                                count(sale_admission_units($db,$grant,true)) === 1;
+                        }
+                    }
+                    if ($next === null && !$sharedHeld) {
+                        $db->prepare("UPDATE order_inbox SET reason='quantity_review',changed_at=? WHERE order_id=? AND reason=''")
+                            ->execute([time(),$id]);
+                        continue;
+                    }
+                }
+            }
+            $linePhase = $phase;
+            if ($phase === 'cancelled' && $line['partIds'] && !sync_cancel_before_shipping($platform, $order)) {
+                $linePhase = 'returning';
+            }
+            $conflictSince = $conflictPilot[$art] ?? ($ordinary ? $order['avitoOperationalSince'] : null);
+            $next ??= sync_warehouse_line($db,$id,$line,$linePhase,$quantity,$conflictSince,$firstParts);
+            if ($ordinary && !$line['partIds'] && !$next['partIds'] && $next['error'] !== '' && !isset($next['stockConflict'])) {
+                $db->prepare("UPDATE order_inbox SET reason='quantity_review',changed_at=? WHERE order_id=? AND reason=''")
+                    ->execute([time(),$id]);
+            }
+            if ($line === $next) continue;
+            stock_save_document($db, 'stockOrders', $id, $next);
+            $changes[] = ['t' => 'stock_order', 'state' => $next['state'], 'art' => (string)$art,
+                'pl' => $platform, 'ref' => $ref, 'n' => $quantity, 'error' => $next['error']]
+                + (isset($next['stockConflict']) ? ['stock_conflict'=>true] : []);
+        }
+        return $changes;
+    });
+}
+
+function sync_warehouse_line(PDO $db,string $id,array $line,string $phase,int $quantity,?int $conflictSince = null,
+                             array $firstParts = []): array {
+    $before = $line['state'];
+    if (in_array($before, ['returning', 'cancelled', 'review'], true)) return $line;
+    if ($phase === 'partial-return') {
+        $line['error'] = 'Частичный возврат. Сверьте фактическое количество и отметьте полученные детали.';
+        return $line;
+    }
+    $phases = ['' => 0, 'reserved' => 1, 'shipped' => 2, 'sold' => 3];
+    if (isset($phases[$phase]) && $phases[$phase] < $phases[$before]) return $line;
+    if ($phase !== 'cancelled' && $line['partIds'] && $quantity !== $line['qty']) {
+        $line['error'] = 'Количество в заказе изменилось. Сверьте позиции перед изменением остатка.';
+        return $line;
+    }
+    if ($phase === 'cancelled' && in_array($before, ['shipped', 'sold'], true)) $phase = 'returning';
+    if ($phase === $before) {
+        $line['error'] = '';
+        return $line;
+    }
+    $date = stock_movement_today();
+    if ($phase === 'cancelled' && !$line['partIds']) {
+        return array_replace($line, ['state' => 'cancelled', 'error' => '']);
+    }
+    if ($phase === 'returning' && !$line['partIds']) {
+        return array_replace($line, ['state' => 'review', 'error' => 'Возврат без связанной складской позиции. Нужна сверка.']);
+    }
+
+    $channel = ['ozon' => 'Ozon', 'ym' => 'Яндекс Маркет', 'avito' => 'Авито'][$line['platform']];
+    $orderPatch = [
+        'stockOrderId' => $id, 'channel' => $channel, 'saleNote' => 'Заказ ' . $channel . ' №' . $line['order'],
+        'status' => $phase === 'sold' ? 'sold' : 'reserved', 'orderShipped' => $phase === 'shipped' || $phase === 'sold',
+    ];
+    if ($phase === 'sold') {
+        $orderPatch += ['soldAt' => $date, 'pricePending' => true, 'soldPrice' => '', 'saleCost' => '', 'reservedAt' => '', 'task' => ''];
+    } else {
+        $orderPatch += ['reservedAt' => $date];
+    }
+    if (!$line['partIds']) {
+        $grant = sale_admission_order($db, array_replace($line, ['qty'=>$quantity]));
+        if ($grant === []) {
+            if ($conflictSince !== null && $quantity === 1) {
+                $conflict = sync_warehouse_shared_conflict($db,$id,$line,$conflictSince);
+                if ($conflict !== null) return $conflict;
+            }
+            $line['error'] = 'Заказ требует ручной сверки по действующему допуску.';
+            $db->prepare("UPDATE order_inbox SET reason='admission_order_review' WHERE order_id=? AND reason=''")
+                ->execute([$id]);
+            $current = sale_admission_get($db, $line['art'], true);
+            sale_admission_save($db, sale_admission_close_request($current, time(), $line['error']));
+            return $line;
+        }
+        $parts = $firstParts ?: ($grant === null
+            ? warehouse_catalog_article_rows($db,$line['art']) : sale_admission_units($db,$grant,false));
+        if ($grant===null && warehouse_catalog_has_table($db,'revision_channel_routes')) {
+            require_once __DIR__.'/revision-channels.php';
+            $pool=null;
+            if (($line['platform']??'')==='ym' && function_exists('market_sales_paused') && market_sales_paused(cfg())) {
+                $pool=revision_channel_pool($db,$line['art'],'ym');
+            }
+            $pool??=revision_channel_pool($db,$line['art']);
+            if ($pool!==null) $parts=array_intersect_key($parts,$pool);
+        }
+        $available = $grant === null && !$firstParts ? 'warehouse_catalog_available' : static fn(array $part): int => 1;
+        if (array_sum(array_map($available, $parts)) < $quantity) {
+            if ($conflictSince !== null && $grant === null && $quantity === 1) {
+                $conflict = sync_warehouse_pilot_conflict($db, $id, $line, $parts, $conflictSince);
+                if ($conflict !== null) return $conflict;
+            }
+            $line['error'] = 'Недостаточно свободных деталей. Проверьте бронь и количество.';
+            return $line;
+        }
+        $left = $quantity;
+        foreach ($parts as $partId => $part) {
+            $take = min($left, $available($part));
+            if (!$take) continue;
+            $line['partIds'][] = stock_change_units($db, (string)$partId, $part, $take, $orderPatch + [
+                'prevStatus' => $part['status'], 'dealId' => '', 'clientId' => '',
+            ], 'sync');
+            $left -= $take;
+            if (!$left) break;
+        }
+        if ($grant !== null) sale_admission_spend($db, $grant, $line['partIds']);
+    } else {
+        $parts = [];
+        $expected = $before === 'sold' ? 'sold' : 'reserved';
+        foreach ($line['partIds'] as $partId) {
+            $part = warehouse_catalog_document($db, 'parts', (string)$partId);
+            if ($phase === 'returning' && ($part['status'] ?? '') === 'returning' && ($part['stockOrderId'] ?? '') === $id) continue;
+            if ($phase === 'returning' && $before === 'sold' && ($part['stockOrderId'] ?? '') !== $id) {
+                $returned = $db->prepare("SELECT 1 FROM docs WHERE collection='stockReturns'
+                    AND json_extract(data,'$.stockOrderId')=? AND json_extract(data,'$.partId')=?");
+                $returned->execute([$id, $partId]);
+                if ($returned->fetchColumn()) continue;
+            }
+            if (($part['stockOrderId'] ?? '') !== $id || ($part['status'] ?? '') !== $expected) {
+                $line['error'] = 'Связанная складская запись изменилась. Требуется сверка заказа.';
+                return $line;
+            }
+            $parts[$partId] = $part;
+        }
+        foreach ($parts as $partId => $part) {
+            if ($phase === 'returning') {
+                stock_begin_return($db, (string)$partId, $part, $date, 'Проверить получение по заказу ' . $line['order'], 'sync');
+            } elseif ($phase === 'cancelled') {
+                stock_save_part($db, (string)$partId, $part, array_replace(stock_clear_sale($part), ['status' => stock_back_status($part)]), 'sync');
+            } else {
+                stock_save_part($db, (string)$partId, $part, array_replace($part, $orderPatch), 'sync');
+            }
+        }
+    }
+    return array_replace($line, ['state' => $phase, 'qty' => $quantity, 'error' => '']);
+}
+
+function sync_warehouse_shared_conflict(PDO $db, string $losingId, array $line, int $since, ?string $avitoListing = null): ?array {
+    $grant = sale_admission_get($db,$line['art'],true);
+    if (!$grant || !sale_admission_shared_order_in_window($grant,$line) || $grant['remaining'] !== 0 ||
+        count($grant['units']) !== 1 || count($grant['spent']) !== 1 ||
+        ($avitoListing !== null && ($grant['routes']['avito']['offerId'] ?? null) !== $avitoListing)) return null;
+    $unitId = array_key_first($grant['units']);
+    if (($grant['spent'][$unitId] ?? null) !== true) return null;
+    $part = warehouse_catalog_document($db,'parts',(string)$unitId);
+    return $part && (string)$part['art'] === $line['art']
+        ? sync_warehouse_pilot_conflict($db,$losingId,$line,[$unitId=>$part],$since) : null;
+}
+
+/** Record only a conflict supported by a different native order and its actual unit. */
+function sync_warehouse_pilot_conflict(PDO $db, string $losingId, array $line, array $parts, int $since): ?array {
+    $created = order_inbox_timestamp((string)($line['created'] ?? ''));
+    if ($created === null || $created < $since) return null;
+    $matches = [];
+    foreach ($parts as $partId=>$part) {
+        $winnerId = (string)($part['stockOrderId'] ?? '');
+        if ($winnerId === '' || $winnerId === $losingId || warehouse_catalog_units($part) !== 1 ||
+            !in_array($part['status'] ?? '', ['reserved','sold'], true)) continue;
+        $winner = warehouse_catalog_document($db, 'stockOrders', $winnerId);
+        $winnerPlatform = $winner['platform'] ?? '';
+        $winnerCreated = order_inbox_timestamp((string)($winner['created'] ?? ''));
+        $expectedState = $part['status'] === 'sold' ? ['sold'] : ['reserved','shipped'];
+        if ($winnerPlatform === $line['platform'] || !in_array($winnerPlatform, ['ozon','ym','avito'], true) ||
+            $winnerCreated === null || $winnerCreated < $since || (string)($winner['art'] ?? '') !== (string)$line['art'] ||
+            ($winner['qty'] ?? null) !== 1 ||
+            !empty($winner['error']) || empty($winner['ref']) || empty($winner['order']) ||
+            !in_array($winner['state'] ?? '', $expectedState, true) || ($winner['partIds'] ?? []) !== [(string)$partId]) continue;
+        $matches[] = ['winnerPlatform'=>$winnerPlatform, 'winnerOrder'=>$winner['order'], 'partId'=>(string)$partId];
+    }
+    if (count($matches) !== 1) return null;
+    $review = $db->prepare("UPDATE order_inbox SET route='review', reason='three_channel_stock_conflict', changed_at=?
+        WHERE platform=? AND reference=? AND item_key=? AND order_id=? AND route='managed' AND reason=''");
+    $review->execute([time(),$line['platform'],$line['ref'],'sku:'.$line['art'],$losingId]);
+    return $review->rowCount() === 1 ? array_replace($line, ['state'=>'review', 'stockConflict'=>$matches[0],
+        'error'=>'Деталь уже закреплена за заказом на другой площадке. Нужна ручная сверка.']) : null;
+}
+
+function sync_warehouse_order_conflicted(PDO $db, string $platform, string $reference): bool {
+    $prefix = sync_warehouse_order_prefix($platform,$reference);
+    $query = $db->prepare("SELECT 1 FROM docs WHERE collection='stockOrders' AND id>=? AND id<?
+        AND json_type(data,'$.stockConflict')='object' LIMIT 1");
+    $query->execute([$prefix,substr($prefix,0,-1).'.']);
+    return (bool)$query->fetchColumn();
+}
+
+function sync_warehouse_conflict_notices(PDO $db): array {
+    $notices = [];
+    $read = $db->query("SELECT id,data FROM docs WHERE collection='stockOrders'
+        AND json_type(data,'$.stockConflict')='object' AND json_extract(data,'$.stockConflict.queuedAt') IS NULL ORDER BY id");
+    $names = ['ozon'=>'Ozon','ym'=>'Яндекс Маркет','avito'=>'Авито'];
+    foreach ($read as $row) {
+        $line = json_decode($row['data'],true,40,JSON_THROW_ON_ERROR);
+        $conflict = $line['stockConflict'];
+        $state = 'stock-conflict:'.$line['art'];
+        $platform = $line['platform'];
+        $order = $line['ref'];
+        $notices[$row['id']] = ['t'=>'order_notice','pl'=>$platform,'ref'=>$order,'state'=>$state,
+            'sync_id'=>tg_notice_id($platform,$order,$state), 'tg'=>['platform'=>$platform,'order'=>$order,'state'=>$state,
+                'text'=>"⚠️ <b>Заказ на ручной сверке</b>\n" . h($names[$platform]) . ' № ' . h($line['order']) . ', артикул ' . h($line['art']) .
+                    ".\nЕдиница уже закреплена за заказом «" . h($names[$conflict['winnerPlatform']]) . '» № ' . h($conflict['winnerOrder']) . '.']];
+    }
+    return $notices;
+}
+
+function sync_warehouse_conflicts_queued(PDO $db, array $ids, int $now): void {
+    if (!$ids) return;
+    stock_transaction($db, static function () use ($db,$ids,$now): void {
+        $save = $db->prepare("UPDATE docs SET data=json_set(data,'$.stockConflict.queuedAt',CAST(? AS INTEGER)) WHERE collection='stockOrders' AND id=?
+            AND json_type(data,'$.stockConflict')='object' AND json_extract(data,'$.stockConflict.queuedAt') IS NULL");
+        foreach ($ids as $id) $save->execute([$now,$id]);
+    });
+}

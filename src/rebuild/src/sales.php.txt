@@ -1,0 +1,107 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use DomainException;
+use PDO;
+
+function upgradeSales(PDO $db): void
+{
+    $db->exec(<<<'SQL'
+    CREATE TABLE sales(
+        id INTEGER PRIMARY KEY,
+        art TEXT NOT NULL REFERENCES items,
+        qty INTEGER NOT NULL CHECK(qty>0),
+        price_kopecks INTEGER NOT NULL CHECK(price_kopecks>0),
+        total_kopecks INTEGER NOT NULL CHECK(total_kopecks=qty*price_kopecks),
+        currency TEXT NOT NULL DEFAULT 'RUB',
+        payment TEXT NOT NULL CHECK(payment IN ('cash','transfer','card','unspecified')),
+        note TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE sale_units(
+        sale_id INTEGER NOT NULL REFERENCES sales,
+        unit_id TEXT NOT NULL REFERENCES units,
+        movement_id INTEGER NOT NULL UNIQUE REFERENCES movements,
+        PRIMARY KEY(sale_id,unit_id)
+    );
+    SQL);
+}
+
+// One SKU and price per sale. Quantity comes only from the selected, versioned QRs.
+function sell(PDO $db, array $command): array
+{
+    $lines = $command['units'] ?? null;
+    if (!is_array($lines) || !array_is_list($lines) || !$lines) {
+        throw new DomainException('Выберите экземпляры для продажи.');
+    }
+    $qty = count($lines);
+    $price = $command['price_kopecks'] ?? null;
+    // Keep the entire receipt exact even after a JSON round trip in the browser.
+    if (!is_int($price) || $price <= 0 || $price > intdiv(9007199254740991, $qty)) {
+        throw new DomainException('Укажите положительную цену с точностью до копеек.');
+    }
+    $payment = field($command, 'payment');
+    if (!in_array($payment, ['cash','transfer','card','unspecified'], true)) {
+        throw new DomainException('Проверьте способ оплаты.');
+    }
+    $note = field($command, 'note', 300, false);
+    $art = null;
+    $selected = [];
+    foreach ($lines as $line) {
+        if (!is_array($line)) throw new DomainException('Проверьте список экземпляров.');
+        $id = scanId($line, 'unit_id');
+        if (isset($selected[$id])) throw new DomainException('Один QR выбран дважды.');
+        $unit = one($db, "SELECT art,version FROM units WHERE id=? AND status='free' AND order_id IS NULL", [$id]);
+        if (!$unit || $unit['version'] !== ($line['version'] ?? null)) {
+            throw new DomainException("Экземпляр $id изменился или уже занят. Откройте продажу заново.");
+        }
+        $art ??= $unit['art'];
+        if ($unit['art'] !== $art) throw new DomainException('Выберите экземпляры одного товара.');
+        $selected[$id] = $unit['version'];
+    }
+    $total = $qty * $price;
+    sql($db, 'INSERT INTO sales(art,qty,price_kopecks,total_kopecks,payment,note,created_at) VALUES(?,?,?,?,?,?,?)',
+        [$art, $qty, $price, $total, $payment, $note, time()]);
+    $sale = (int)$db->lastInsertId();
+    foreach ($selected as $id=>$version) {
+        $id = (string)$id;
+        $change = sql($db, "UPDATE units SET status='sold', checked_at=NULL, version=version+1
+                            WHERE id=? AND version=? AND status='free' AND order_id IS NULL", [$id,$version]);
+        if ($change->rowCount() !== 1) throw new DomainException('Проверьте доступность выбранных деталей.');
+        movement($db, $id, 'sell', "Продажа № $sale");
+        sql($db, 'INSERT INTO sale_units(sale_id,unit_id,movement_id) VALUES(?,?,?)', [$sale,$id,$db->lastInsertId()]);
+    }
+    return ['sale_id'=>$sale, 'art'=>$art, 'total_kopecks'=>$total];
+}
+
+// A legacy sale has a movement only, with no known price or payment.
+const LEGACY_SALES = "m.kind='sell' AND NOT EXISTS (SELECT 1 FROM sale_units WHERE movement_id=m.id)";
+
+function saleCount(PDO $db): int
+{
+    return $db->query('SELECT (SELECT count(*) FROM sales) +
+        (SELECT count(*) FROM movements m WHERE '.LEGACY_SALES.')')->fetchColumn();
+}
+
+function saleSnapshot(PDO $db, int $limit=-1, int $offset=0): array
+{
+    // Select the page before reading QR lists or notes.
+    $legacy = LEGACY_SALES;
+    $rows = sql($db, "WITH receipts AS (
+            SELECT id, created_at, NULL AS movement_id FROM sales
+            UNION ALL
+            SELECT NULL, m.created_at, m.id FROM movements m WHERE $legacy
+            ORDER BY created_at DESC, id DESC, movement_id DESC LIMIT ? OFFSET ?
+        )
+        SELECT r.id, coalesce(s.art,u.art) AS art, coalesce(s.qty,1) AS qty,
+            s.price_kopecks,s.total_kopecks,s.currency,s.payment,coalesce(s.note,m.note) AS note,r.created_at,
+            CASE WHEN r.id IS NULL THEN json_array(m.unit_id)
+                 ELSE (SELECT json_group_array(unit_id) FROM sale_units WHERE sale_id=r.id) END AS units
+        FROM receipts r LEFT JOIN sales s ON s.id=r.id LEFT JOIN movements m ON m.id=r.movement_id
+        LEFT JOIN units u ON u.id=m.unit_id
+        ORDER BY r.created_at DESC, r.id DESC, r.movement_id DESC", [$limit,$offset])->fetchAll();
+    foreach ($rows as &$row) $row['units'] = json_decode($row['units'], true, flags:JSON_THROW_ON_ERROR);
+    return $rows;
+}

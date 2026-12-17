@@ -1,0 +1,256 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/revision-channels.php';
+require_once __DIR__.'/lib.php';
+require_once __DIR__.'/batch-publish.php';
+
+function revision_channel_reply(array $reply,array $path,bool $paged=false): array {
+    [$code,$body]=$reply;
+    if ($code!==200 || !is_array($body) || !empty($body['error']) || ($body['success']??true)!==true || isset($body['errors']) && $body['errors'] || ($body['status']??'OK')!=='OK') {
+        throw new RuntimeException('Источник вернул HTTP '.$code.' или ошибку данных.');
+    }
+    if ((!$paged && !empty($body['result']['paging']['nextPageToken'])) || !empty($body['has_next'])) throw new RuntimeException('Источник вернул неполную выборку.');
+    foreach ($path as $key) $body=$body[$key]??null;
+    if (!is_array($body) || !array_is_list($body)) throw new RuntimeException('Источник не подтвердил полный список.');
+    return $body;
+}
+
+function revision_channel_ozon(string $art,array $config): array {
+    if ((string)($config['ozon_client']??'')!==REVISION_OZON_SELLER) throw new DomainException('Другой кабинет Ozon.');
+    $reply=ozon('/v3/product/info/list',['offer_id'=>[$art]],$config,false,6);
+    $items=revision_channel_reply($reply,['items']);
+    if (!revision_ozon_complete($reply[1])) throw new RuntimeException('Неполный ответ Ozon.');
+    if (count($items)>1) return array_map(static fn($item)=>revision_ozon_proof($item,$config),$items);
+    if (!$items) foreach (['ALL','ARCHIVED'] as $visibility) {
+        $reply=ozon('/v3/product/list',['filter'=>['offer_id'=>[$art],'visibility'=>$visibility],'limit'=>2],$config,false,6);
+        $matches=revision_channel_reply($reply,['result','items']);
+        if ($matches || !empty($reply[1]['result']['total']) || !empty($reply[1]['result']['last_id'])) {
+            throw new DomainException('В каталоге Ozon есть запись, которую не вернула подробная карточка. Проверьте прежний ID и архив.');
+        }
+    }
+    $out=[];
+    foreach ($items as $item) {
+        $proof=revision_ozon_proof($item,$config); $id=$proof['id']; $sku=$proof['sku'];
+        if ($proof['art']!==$art) return [$proof+['title'=>(string)($item['name']??''),'state'=>'unknown']];
+        $price=$item['price']??null; $currency=$item['currency_code']??null;
+        if ($currency===null || !is_numeric($price)) {
+            $prices=revision_channel_reply(ozon('/v5/product/info/prices',['filter'=>['offer_id'=>[$art],'visibility'=>'ALL'],'limit'=>2],$config,false,6),['items']);
+            $row=count($prices)===1 && (string)($prices[0]['product_id']??'')===$id && ($prices[0]['offer_id']??null)===$art?$prices[0]:[];
+            $price=$row['price']['price']??null; $currency=$row['price']['currency_code']??null;
+        }
+        $qty=publication_ozon_observed_stock($art,$config,true);
+        $hidden=($item['visibility_details']['active_product']??true)===false ||
+            ($item['visible']??true)===false || ($item['statuses']['is_created']??true)===false ||
+            in_array(mb_strtolower(trim((string)($item['statuses']['status_name']??''))),['не продаётся','не продается'],true);
+        $state=match(true) {
+            !empty($item['is_archived']) || !empty($item['is_autoarchived'])=>'archived',
+            $hidden || publication_ozon_state('imported',$item)!=='ready'=>'unavailable',
+            ($qty['status']??'')!=='qty'=>'unknown', $qty['qty']<=0=>'unavailable',
+            !empty($item['visibility_details']['has_price']) && !empty($item['visibility_details']['has_stock'])=>'active',
+            default=>'unavailable',
+        };
+        $out[]=$proof+['title'=>(string)($item['name']??''),
+            'statusText'=>(string)($item['statuses']['status_name']??''),'state'=>$state,'qty'=>($qty['status']??'')==='qty'?$qty['qty']:null,'price'=>is_numeric($price) && $currency==='RUB'?(float)$price:null,
+            'url'=>ctype_digit($sku)?'https://www-ozon-ru.invalid/product/'.$sku.'/':'',
+            'ready'=>!$hidden && publication_ozon_state('imported',$item)==='ready' && empty($item['is_archived']) && empty($item['is_autoarchived']),
+            'otherStock'=>!empty($qty['otherStock']) || !empty($qty['reserved'])];
+    }
+    return $out;
+}
+
+/** Market rejects offerIds with archived=true. Share only a completed archive walk within this request. */
+function revision_channel_market_archive(string $art,string $path,array $c): array {
+    static $accounts=[];
+    $account=hash('sha256',$path."\n".($c['ym_key']??''));
+    if (isset($accounts[$account])) return $accounts[$account][$art]??[];
+    $index=[]; $seen=[]; $token='';
+    do {
+        $query='?limit=100'.($token===''?'':'&pageToken='.rawurlencode($token));
+        $reply=ym('POST',$path.$query,['archived'=>true],$c,6);
+        $items=revision_channel_reply($reply,['result','offerMappings'],true);
+        foreach ($items as $row) {
+            $offer=$row['offer']??null;
+            if (!is_array($offer) || !is_string($offer['offerId']??null) || $offer['offerId']==='') {
+                throw new RuntimeException('Строка архива Маркета не содержит артикул.');
+            }
+            $index[$offer['offerId']][]=[
+                'offer'=>array_intersect_key($offer,array_flip(['offerId','name','archived','cardStatus','marketSku'])),
+                'mapping'=>array_intersect_key($row['mapping']??[],array_flip(['marketModelId','marketSku'])),
+            ];
+        }
+        $paging=$reply[1]['result']['paging']??[];
+        $token=is_array($paging)?($paging['nextPageToken']??''):null;
+        if (!is_string($token) || isset($seen[$token])) throw new RuntimeException('Некорректное продолжение архива Маркета.');
+        $seen[$token]=true;
+    } while ($token!=='');
+    $accounts[$account]=$index;
+    return $index[$art]??[];
+}
+
+function revision_channel_market(string $art,array $c): array {
+    $path='/v2/businesses/'.(int)$c['ym_business'].'/offer-mappings';
+    $items=revision_channel_reply(ym('POST',$path,['offerIds'=>[$art]],$c,6),['result','offerMappings']);
+    $isArchive=false;
+    if (!$items) {
+        $items=revision_channel_market_archive($art,$path,$c);
+        $isArchive=true;
+    }
+    if (!$items) return [];
+    $prefix='/v2/campaigns/'.(int)$c['ym_campaign'].'/offers';
+    $offers=revision_channel_reply(ym('POST',$prefix,['offerIds'=>[$art]],$c,6),['result','offers']);
+    $o=count($offers)===1 && ($offers[0]['offerId']??'')===$art?$offers[0]:[];
+    $sellerPrice=$o['campaignPrice']??$o['basicPrice']??[];
+    $rubles=in_array($sellerPrice['currencyId']??'RUR',['RUB','RUR'],true);
+    $stocks=revision_channel_reply(ym('POST',$prefix.'/stocks',['offerIds'=>[$art]],$c,6),['result','warehouses']);
+    $amounts=[]; $otherStock=false;
+    foreach ($stocks as $wh) foreach ($wh['offers']??[] as $offer) {
+        if (($offer['offerId']??'')!==$art) throw new DomainException('Неоднозначный ответ склада Маркета.');
+        $s=array_column($offer['stocks']??[],'count','type');
+        if (!empty($s['FREEZE'])) $otherStock=true;
+        if (!isset($s['AVAILABLE']) && ($s['FIT']??null)===0 && ($s['FREEZE']??null)===0) $s['AVAILABLE']=0;
+        $amounts[]=$s['AVAILABLE']??null;
+    }
+    $qty=count($amounts)===1 && is_int($amounts[0])?$amounts[0]:null;
+    $out=[];
+    foreach ($items as $item) {
+        [$mapped,$id]=publication_market_state($item);
+        $status=$o['status']??'';
+        $archived=$isArchive || !empty($item['offer']['archived']);
+        if (isset($item['offer']['marketSku']) && $id!==(string)$item['offer']['marketSku']) throw new DomainException('Идентификаторы модели внутри ответа Маркета различаются.');
+        $ready=!$archived && $mapped==='ready' && in_array($status,['PUBLISHED','NO_STOCKS'],true);
+        $model=(string)($item['mapping']['marketModelId']??'');
+        $sellerUrl='https://partner-market-yandex-ru.invalid/business/'.(int)$c['ym_business'].'/assortment/offer-card?offerId='.rawurlencode($art);
+        $buyerUrl=ctype_digit($model) && (int)$model>0 && ctype_digit($id) && (int)$id>0
+            ? 'https://market.invalid/product--/'.$model.'?sku='.$id : '';
+        $out[]=['art'=>(string)($item['offer']['offerId']??''),'id'=>$id,'title'=>(string)($item['offer']['name']??''),
+            'state'=>$archived?'archived':($status==='PUBLISHED' && $ready && $qty>0?'active':'unavailable'),
+            'ready'=>$ready,'qty'=>$qty,'otherStock'=>$otherStock || count($stocks)>1,
+            'price'=>$rubles?($sellerPrice['value']??null):null,'url'=>$buyerUrl?:$sellerUrl,'sellerOnly'=>$buyerUrl==='','sellerUrl'=>$sellerUrl];
+    }
+    return $out;
+}
+
+function revision_channel_no_market_offer(string $art,array $c): bool {
+    $out=revision_channel_market($art,$c);
+    return !$out || count($out)===1 && $out[0]['state']==='archived' && $out[0]['qty']===0;
+}
+
+/** Verify the campaign belongs to the configured business; infer its warehouse only from a single unambiguous response. */
+function revision_channel_market_warehouse(string $art,array $c): ?string {
+    [$code,$body]=ym('GET','/v2/campaigns',null,$c,6);
+    if ($code!==200 || !is_array($body['campaigns']??null)) throw new DomainException('Кабинет Маркета не подтвердил перечень кампаний.');
+    $found=array_filter($body['campaigns'],static fn($r)=>(string)($r['id']??'')===(string)($c['ym_campaign']??'') &&
+        (string)($r['business']['id']??'')===(string)($c['ym_business']??''));
+    if (count($found)!==1) throw new DomainException('Кампания не принадлежит настроенному бизнесу Маркета.');
+    $shops=revision_channel_reply(ym('POST','/v2/campaigns/'.(int)$c['ym_campaign'].'/offers/stocks',['offerIds'=>[$art]],$c,6),['result','warehouses']);
+    if (count($shops)!==1) return null;
+    $id=(string)($shops[0]['warehouseId']??''); $configured=(string)($c['ym_warehouse']??'');
+    return ctype_digit($id) && $id!=='0' && ($configured==='' || $id===$configured)?$id:null;
+}
+
+function revision_channel_site(PDO $db,string $art): array {
+    $source=file_get_contents(site_data().'/import/data.json');
+    if ($source===false) throw new RuntimeException('Недоступен исходный каталог сайта.');
+    $catalog=json_decode($source,true,64,JSON_THROW_ON_ERROR);
+    if (!is_array($catalog['parts']??null) || !is_array($catalog['types']??null)) throw new RuntimeException('Неполный каталог сайта.');
+    $matches=array_values(array_filter($catalog['parts'],static fn($p)=>(string)$p['art']===$art));
+    if (count($matches)>1) throw new DomainException('В каталоге сайта несколько карточек.');
+    $entry=$matches[0]??null; $visible=$entry!==null;
+    if (revision_channel_exists($db,'warehouse_catalog')) {
+        $q=$db->prepare('SELECT part_id,settings FROM warehouse_catalog WHERE art=?'); $q->execute([$art]);
+        if ($row=$q->fetch(PDO::FETCH_ASSOC)) {
+            $setting=json_decode($row['settings'],true,32,JSON_THROW_ON_ERROR);
+            $part=warehouse_catalog_document($db,'parts',$row['part_id']);
+            $visible=!empty($setting['visible']);
+            $entry=warehouse_catalog_entry($db,$row['part_id'],$setting,$part,$entry,array_column($catalog['types'],0,1))
+                ?? ['name'=>$setting['name'],'slug'=>$setting['slug'],'qty'=>0,'price'=>$setting['price']];
+        }
+    }
+    if ($entry===null) return [];
+    $url='https://shop.invalid'.part_url($entry+['art'=>$art]);
+    $qty=part_qty($entry);
+    // The catalog read model and public entry point must both have caught up.
+    $active=false;
+    if ($visible && $qty>0) {
+        [$code,,$html]=http('GET',$url,[],null,false,6);
+        if (!in_array($code,[200,404],true)) throw new RuntimeException('Страница сайта недоступна для сверки.');
+        $active=$code===200 && preg_match('~(?:schema.org/|["\x27])InStock~i',(string)$html)===1;
+    }
+    return [['art'=>$art,'id'=>$art,'title'=>$entry['name'],'state'=>$active?'active':($visible?'unavailable':'archived'),
+        'url'=>$url,'qty'=>$qty,'price'=>$entry['price'],'ready'=>$visible]];
+}
+
+function revision_channel_avito(string $art,array $identity,array $part,string $bound): array {
+    $feed=data_dir().'/avito_src.xml';
+    [$doc,$all]=publication_avito_index((string)file_get_contents($feed));
+    $fid=(string)($part['feed_id']??$art);
+    $ad=$all[$fid]??null;
+    $pair=revision_avito_pair($fid); $linked=$pair['avito_id']??'';
+    if ($linked!=='' && $bound!=='' && $linked!==$bound) throw new DomainException('Привязки XML и кабинета Авито расходятся.');
+    $id=$linked?:$bound;
+    if ($id==='') {
+        if (!$ad) return [];
+        return [['art'=>'','artOrigin'=>'xml','id'=>'','title'=>$ad->getElementsByTagName('Title')->item(0)?->textContent??'',
+            'titleOrigin'=>'xml','state'=>'pending','ready'=>false,'qty'=>null,'url'=>'']];
+    }
+    [$card,$proof]=revision_avito_card($id,$pair,$art);
+    $title=(string)($card['title']??'');
+    $url=(string)($card['url']??'');
+    // Item detail can omit title. Corroborate the verified feed ID with its public title slug.
+    if ($title==='' && $ad && $linked===$id) {
+        $feedTitle=$ad->getElementsByTagName('Title')->item(0)?->textContent??'';
+        $remote=revision_channel_title(basename((string)parse_url($url,PHP_URL_PATH)));
+        $slug=revision_channel_title(translit($feedTitle));
+        if ($slug!=='' && str_contains(' '.$remote.' ',' '.$slug.' ')) $title=$feedTitle;
+    }
+    // Inactivity alone is not a stock reading. Preserve archive evidence if quantity is unavailable.
+    try { $qty=avito_available_stock($id,6,true); }
+    catch (Throwable) { $qty=null; }
+    $state=match($card['status']){'active'=>$qty===null?'unknown':($qty>0?'active':'unavailable'),'old','removed'=>'archived',default=>'unavailable'};
+    return [$proof+['title'=>$title,'titleOrigin'=>($title!=='' && empty($card['title']))?'xml':'channel','statusText'=>$card['status'],'state'=>$state,'qty'=>$qty,'url'=>$url,
+        'ready'=>$linked===$id && $ad!==null && $card['status']==='active','price'=>$card['price']??null]];
+}
+
+function revision_channel_read(PDO $db,string $art,array $identity,string $channel,array $c,array $map,array $bindings): array {
+    $part=$map[$art]??[];
+    $field=['ozon'=>'ozon_pid','ym'=>'ym_sku','avito'=>'avito','site'=>''][$channel];
+    $bound=(string)($bindings[$art][$field]??$part['sale_ids'][$channel]??($channel==='avito'?($part['avito']??''):''));
+    $source=['ozon'=>'Ozon Seller API','ym'=>'API Маркета','site'=>'Каталог и страница сайта','avito'=>'XML и API Авито'][$channel];
+    try {
+        $rows=match($channel){
+            'ozon'=>revision_channel_ozon($art,$c),'ym'=>revision_channel_market($art,$c),
+            'avito'=>revision_channel_avito($art,$identity,$part,$bound),'site'=>revision_channel_site($db,$art),
+        };
+        $view=revision_channel_classify($art,$channel,$identity,$rows,$bound,$source);
+        if (isset($view['identityProof'])) {
+            try { revision_article_check($art,$channel,$view['identityProof'],$map,$bindings); }
+            catch (DomainException $e) {
+                unset($view['identityProof']);
+                $view['state']='conflict'; $view['label']=REVISION_CHANNEL_LABELS['conflict'];
+                $view['reason']=$e->getMessage(); $view['binding']=revision_evidence_report('contradiction',$view['reason']);
+            }
+        }
+        if ($view['state']==='missing') {
+            if (!function_exists('revision_match_cards')) require_once data_root().'/stock-data/revision-match.php';
+            foreach (revision_match_cards($db)[$art]['links']??[] as $link) {
+                if ($link['channel']!==REVISION_CHANNEL_NAMES[$channel]) continue;
+                $view=revision_channel_view('conflict',$source,(string)$link['id'],'','Кабинет не вернул карточку, но в истории есть прежняя привязка. Проверьте архив.');
+                $view['binding']=revision_evidence_report('review',$view['reason']);
+                break;
+            }
+        }
+        if (count($rows)===1 && $view['state']==='conflict' && ($rows[0]['state']==='archived' ||
+            $rows[0]['state']==='unavailable' && empty($rows[0]['ready']) && $rows[0]['qty']===0)) $view['protected']=true;
+        if (count($rows)===1 && !in_array($view['state'],['conflict','unknown'],true)) {
+            $view['ready']=!empty($rows[0]['ready']); $view['otherStock']=!empty($rows[0]['otherStock']);
+        }
+    } catch (DomainException $e) {
+        $view=revision_channel_view('conflict',$source,$bound,'',$e->getMessage());
+        $view['binding']=revision_evidence_report('review',$view['reason']);
+    } catch (Throwable $e) {
+        $view=revision_channel_view('unknown',$source,$bound,'','Не удалось полностью прочитать данные канала.');
+        $view['binding']=revision_evidence_report('no_response',$view['reason']);
+    }
+    $view['checkedAt']=gmdate('c');
+    return $view;
+}

@@ -1,0 +1,168 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use DomainException;
+use PDO;
+
+require_once __DIR__.'/returns.php';
+
+function importOrder(PDO $db, array $command): array
+{
+    $listing = one($db, 'SELECT * FROM listings WHERE id=?', [field($command, 'listing_id')]);
+    if (!$listing || $listing['verified'] !== 1) {
+        throw new DomainException('Связь карточки с товаром не подтверждена.');
+    }
+    foreach (['channel', 'account', 'art', 'warehouse', 'sku', 'offer'] as $key) {
+        if (array_key_exists($key, $command) && $command[$key] !== $listing[$key]) {
+            throw new DomainException('Идентификаторы заказа не совпадают с карточкой площадки.');
+        }
+    }
+    $qty = $command['qty'] ?? null;
+    if (!is_int($qty) || $qty < 1 || $qty > 999999) {
+        throw new DomainException('Укажите целое положительное количество.');
+    }
+    $shipBy = $command['ship_by'] ?? null;
+    if ($shipBy !== null && (!is_int($shipBy) || $shipBy < 1 || $shipBy > 253402300799)) {
+        throw new DomainException('Проверьте срок отправки заказа.');
+    }
+    $reference = field($command, 'external_id', 128, false);
+    $account = $listing['account'];
+    $channel = $listing['channel'];
+    if ($reference === '') {
+        $next = sql($db, 'SELECT count(*) + 10001 FROM orders')->fetchColumn();
+        do {
+            $reference = (string)$next++;
+        } while (one($db, 'SELECT id FROM orders WHERE external_id=?', [$reference]));
+    }
+
+    // A replay can arrive with a fresh command key even after cancellation or return.
+    $prior = one($db, 'SELECT * FROM orders WHERE channel=? AND account=? AND external_id=?',
+        [$channel, $account, $reference]);
+    if ($prior) {
+        if ($prior['listing_id'] !== $listing['id'] || $prior['qty'] !== $qty || $prior['art'] !== $listing['art']) {
+            throw new DomainException('Для этого номера заказа уже записан другой состав. Нужна сверка.');
+        }
+        if ($shipBy !== null && $prior['ship_by'] === null) {
+            sql($db, 'UPDATE orders SET ship_by=? WHERE id=?', [$shipBy, $prior['id']]);
+        }
+        return ['order_id' => $prior['id']];
+    }
+
+    // All or nothing. No partial reservation on a shortage, including two buyers of the last QR.
+    $available = eligible($db, $listing);
+    $units = count($available) >= $qty ? array_slice($available, 0, $qty) : [];
+    $order = 'order-' . bin2hex(random_bytes(8));
+    sql($db, "INSERT INTO orders(id,channel,account,external_id,listing_id,art,qty,state,units,picked,created_at)
+              VALUES(?,?,?,?,?,?,?,?,?,'[]',?)", [
+        $order, $channel, $account, $reference, $listing['id'], $listing['art'], $qty,
+        $units ? 'reserved' : 'conflict', json_encode($units, JSON_THROW_ON_ERROR), time(),
+    ]);
+    if ($shipBy !== null) sql($db, 'UPDATE orders SET ship_by=? WHERE id=?', [$shipBy, $order]);
+    if (!$units) {
+        movement($db, null, 'conflict', 'Недостаточно свободных экземпляров', $order);
+    }
+    foreach ($units as $id) {
+        claimOrderUnit($db, $order, $listing['art'], $id);
+    }
+    return ['order_id' => $order];
+}
+
+function claimOrderUnit(PDO $db, string $order, string $art, string $id, string $note=''): void
+{
+    $claim = sql($db, "UPDATE units SET status='reserved', order_id=?, version=version+1
+                       WHERE id=? AND art=? AND status='free' AND order_id IS NULL",
+        [$order, $id, $art]);
+    if ($claim->rowCount() !== 1) {
+        throw new DomainException('Экземпляр уже занят. Проверьте остаток.');
+    }
+    movement($db, $id, 'reserve', $note, $order);
+}
+
+function pickOrderUnit(PDO $db, array $command, array $order): void
+{
+    $unit = scanId($command, 'unit_id');
+    $id = $order['id'];
+    if (!in_array($unit, $order['units'], true)) {
+        throw new DomainException('Этот QR не входит в заказ. Проверьте выбранный экземпляр.');
+    }
+    if (in_array($unit, $order['picked'], true)) return;
+    if ($order['state'] !== 'reserved' ||
+        !one($db, "SELECT id FROM units WHERE id=? AND order_id=? AND status='reserved'", [$unit, $id])) {
+        throw new DomainException('Резерв этой детали изменился.');
+    }
+    $order['picked'][] = $unit;
+    $complete = count($order['picked']) === $order['qty'];
+    sql($db, 'UPDATE orders SET picked=?, state=? WHERE id=?',
+        [json_encode($order['picked'], JSON_THROW_ON_ERROR), $complete ? 'packed' : 'reserved', $id]);
+    movement($db, $unit, 'pick', '', $id);
+}
+
+function changeOrderUnits(PDO $db, array $order, string $action, string $expected, string $newStatus, string $note=''): void
+{
+    $id = $order['id'];
+    foreach ($order['units'] as $unit) {
+        $change = sql($db, 'UPDATE units SET status=?, order_id=?, version=version+1,
+                            checked_at=CASE WHEN ? THEN NULL ELSE checked_at END
+                            WHERE id=? AND order_id=? AND status=?',
+            [$newStatus, $newStatus === 'free' ? null : $id, (int)($newStatus === 'shipped'), $unit, $id, $expected]);
+        if ($change->rowCount() !== 1) throw new DomainException('Связь экземпляра с заказом изменилась.');
+        movement($db, $unit, $action, $note, $id);
+    }
+}
+
+function orders(PDO $db, array $command): array
+{
+    $action = $command['action'];
+    if ($action === 'import_order') return importOrder($db, $command);
+
+    $id = field($command, 'order_id');
+    $order = one($db, 'SELECT * FROM orders WHERE id=?', [$id]);
+    if (!$order) throw new DomainException('Заказ не найден.');
+    foreach (['units', 'picked', 'received'] as $key) {
+        $order[$key] = json_decode($order[$key], true, 16, JSON_THROW_ON_ERROR);
+    }
+    $result = ['order_id' => $id];
+    if ($action === 'pick') {
+        pickOrderUnit($db, $command, $order);
+        return $result;
+    }
+    if (in_array($action, ['return_delivery','return_arrived','receive'], true)) {
+        return $result + ['return_id'=>returnParcel($db, $order, $command)];
+    }
+
+    $current = $order['state'];
+    $cancelling = in_array($action, ['cancel','ambiguous_cancel'], true);
+    if ($action === 'request_return' || ($cancelling && in_array($current, ['shipped','sold'], true))) {
+        return $result + ['return_id'=>requestReturn($db, $order, $command)];
+    }
+    if (in_array($current, ['returning','partial_return','returned'], true)) {
+        if ($cancelling) return $result;
+        if ($action === 'deliver') {
+            // Delivery can arrive after a partial return. Only the remaining
+            // shipment is affected, never the received QR or its next order.
+            $order['units'] = sql($db, "SELECT id FROM units WHERE order_id=? AND status='shipped'", [$id])
+                ->fetchAll(PDO::FETCH_COLUMN);
+            changeOrderUnits($db, $order, $action, 'shipped', 'sold');
+            return $result;
+        }
+    }
+    // Uncertain shipment leaves the exact QR locked. Only a confirmed pre-shipment
+    // cancellation or an inspection of the physical return can make it free.
+    [$from, $next, $newStatus] = match ($action) {
+        'ambiguous_cancel' => [['reserved', 'packed'], 'uncertain', 'reserved'],
+        'cancel' => [['reserved', 'packed', 'uncertain'], 'cancelled', 'free'],
+        'ship' => [['packed'], 'shipped', 'shipped'],
+        'deliver' => [['shipped'], 'sold', 'sold'],
+        default => throw new DomainException('Неизвестная операция с заказом.'),
+    };
+    if ($current === $next) return $result;
+    if (!in_array($current, $from, true)) {
+        throw new DomainException('Операция недоступна на текущем этапе заказа.');
+    }
+    $note = $action === 'cancel' ? field($command, 'note', 300, false) : '';
+    changeOrderUnits($db, $order, $action, $current === 'shipped' ? 'shipped' : 'reserved', $newStatus, $note);
+    sql($db, 'UPDATE orders SET state=? WHERE id=?', [$next, $id]);
+    return $result;
+}

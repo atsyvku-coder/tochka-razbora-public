@@ -1,0 +1,378 @@
+<?php
+declare(strict_types=1);
+
+const TR_INTAKE_SCOPES = ['stock','sales','ozon','marketplace','avito'];
+const TR_INTAKE_CHANNELS = ['avito','ozon','marketplace'];
+const TR_INTAKE_OWNER_FIELDS = ['kit','package','disposition','identityConfirmed'];
+const TR_INTAKE_COMPATIBILITY = ['models','numbers','fit','sources'];
+const TR_INTAKE_CONTENT = ['name','category','brand','pn','execution','title','marketplaceTitle','identityEvidence','numbers',
+    'models','fit','sources','photos','action','article','note','checks','candidates','channels','ozonStandard','kit'];
+
+function tr_intake_schema(PDO $db): void {
+    $db->exec("CREATE TABLE IF NOT EXISTS batches (box TEXT PRIMARY KEY, digest TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS tr_intake_digest ON batches(digest);
+        CREATE TABLE IF NOT EXISTS batch_units (unit TEXT PRIMARY KEY, part_id TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS intake_research_tasks (id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, rows TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS intake_research_results (task_id TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL,
+            PRIMARY KEY(task_id,digest));");
+}
+
+function tr_intake_json(mixed $value): string {
+    return json_encode($value,JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+}
+
+function tr_intake_text(mixed $value, int $cap = 160): string {
+    if (!is_string($value) || !mb_check_encoding($value,'UTF-8') || mb_strlen($value) > $cap || str_contains($value,"\0")) {
+        throw new DomainException('Недопустимый формат или длина поля.');
+    }
+    return trim($value);
+}
+
+function tr_intake_enum(mixed $value, array $choices): string {
+    if (!in_array($value,$choices,true)) throw new DomainException('Недопустимое значение поля.');
+    return $value;
+}
+
+function tr_intake_list(mixed $value, int $limit = 40): array {
+    if (!is_array($value) || !array_is_list($value) || count($value)>$limit) throw new DomainException('Проверьте размер и формат списка.');
+    return $value;
+}
+
+function tr_intake_text_list(mixed $value, int $limit, int $length): array {
+    return array_values(array_unique(array_filter(array_map(static fn($v)=>tr_intake_text($v,$length),
+        tr_intake_list($value,$limit)),static fn($v)=>$v!=='')));
+}
+
+function tr_intake_default(array $source): array {
+    return [
+        'name'=>$source['name'],'category'=>$source['name'],'qty'=>$source['qty'],'brand'=>'','pn'=>'','execution'=>'','title'=>'',
+        'marketplaceTitle'=>'','identityEvidence'=>'','numbers'=>[],'models'=>[],'fit'=>'','sources'=>[],'photos'=>$source['photos'],
+        'condition'=>'','action'=>'review','article'=>'','note'=>'','checks'=>array_fill_keys(TR_INTAKE_SCOPES,['status'=>'pending','evidence'=>'']),
+        'candidates'=>[],'physical'=>false,'units'=>[],'defect'=>$source['defect'],'channels'=>TR_INTAKE_CHANNELS,
+        'prices'=>array_fill_keys(TR_INTAKE_CHANNELS,null),'priceBasis'=>'','economy'=>[],'economyExceptions'=>[],'ozonStandard'=>'pending',
+        'kit'=>'','package'=>null,'disposition'=>'','identityConfirmed'=>false,
+    ];
+}
+
+function tr_intake_owner_fields(array $data): array {
+    return $data + ['kit'=>'','package'=>null,'disposition'=>($data['action'] ?? '')==='exclude' ? 'deferred' : '',
+        'identityConfirmed'=>false];
+}
+
+function tr_intake_parse(string $text, array $photos): array {
+    if (strlen($text)>240000 || !mb_check_encoding($text,'UTF-8')) throw new DomainException('Список UTF-8 должен быть меньше 240 КБ.');
+    $text = preg_replace('/^\xEF\xBB\xBF/','',$text);
+    $rows = [];
+    $claimed = [];
+    foreach (preg_split('/\R/u',$text) as $raw) {
+        if (trim($raw)==='' || preg_match('/^# (box|title|photos) .+/u',$raw)) continue;
+        $fields = explode("\t",$raw);
+        if (array_slice($fields,0,3) === ['количество','название','парт-номер']) continue;
+        if (count($fields)<3 || count($fields)>5 || !preg_match('/^[1-9]\d{0,2}$/D',trim($fields[0]))) {
+            throw new DomainException('Строка '.(count($rows)+1).': нужны количество, название и колонка PN.');
+        }
+        $names = tr_intake_text_list(explode(';',$fields[3] ?? ''),20,360);
+        foreach ($names as $name) {
+            if (!isset($photos[$name]) || isset($claimed[$photos[$name]['id']])) throw new DomainException('Проверьте наличие и уникальность выбранного фото.');
+            $claimed[$photos[$name]['id']] = true;
+        }
+        $line = ['qty'=>(int)$fields[0],'name'=>tr_intake_text($fields[1]),'marking'=>tr_intake_text($fields[2],240),
+            'photos'=>$names,'defect'=>tr_intake_text($fields[4] ?? '',600)];
+        if (!$line['name']) throw new DomainException('Заполните название детали.');
+        $rows[] = $line;
+    }
+    if (!$rows || count($rows)>500) throw new DomainException('Требуется от 1 до 500 строк.');
+    return $rows;
+}
+
+function tr_intake_create(PDO $db,string $box,string $list,string $archive,string $donor): array {
+    $box = tr_intake_text($box,32);
+    if (!preg_match('/^[\pL\pN][\pL\pN_-]*$/uD',$box)) throw new DomainException('Проверьте код коробки.');
+    if (!stock_photo_id($donor) || !warehouse_catalog_document($db,'donors',$donor)) throw new DomainException('Выберите источник поступления.');
+    $files = tr_intake_read_zip($archive);
+    ksort($files,SORT_STRING);
+    $source = tr_intake_parse($list,$files);
+    $digest = hash('sha256',tr_intake_json([$box,$donor,$source,$files]));
+    return stock_transaction($db,static function()use($db,$box,$donor,$source,$files,$digest) {
+        $statement = $db->prepare('SELECT box FROM batches WHERE digest=?');
+        $statement->execute([$digest]);
+        $previous = $statement->fetchColumn();
+        $statement->closeCursor();
+        if ($previous !== false) return ['batchId'=>$previous,'duplicate'=>true];
+        $id = bin2hex(random_bytes(16));
+        $rows = [];
+        foreach ($source as $index=>$line) {
+            $rows[] = ['id'=>(string)($index+1),'rev'=>1,'source'=>$line,'data'=>tr_intake_default($line),
+                'priceLocks'=>[],'contentApproval'=>null,'staged'=>null];
+        }
+        $db->prepare('INSERT INTO batches VALUES(?,?,?)')->execute([$id,$digest,tr_intake_json([
+            'id'=>$id,'box'=>$box,'donor'=>$donor,'rows'=>$rows,'photos'=>$files,'updatedAt'=>gmdate(DATE_ATOM),
+        ])]);
+        return ['batchId'=>$id,'duplicate'=>false];
+    });
+}
+
+function tr_intake_load(PDO $db,mixed $id): array {
+    if (!is_string($id) || !preg_match('/^[a-f0-9]{32}$/D',$id)) throw new DomainException('Выберите партию.');
+    $statement = $db->prepare('SELECT data FROM batches WHERE box=?');
+    $statement->execute([$id]);
+    $raw = $statement->fetchColumn();
+    $statement->closeCursor();
+    if ($raw === false) throw new DomainException('Партия не найдена.');
+    $batch = json_decode($raw,true,64,JSON_THROW_ON_ERROR);
+    foreach ($batch['rows'] as &$row) $row['data'] = tr_intake_owner_fields($row['data']);
+    unset($row);
+    return $batch;
+}
+
+function tr_intake_change(PDO $db,mixed $id,callable $work): array {
+    return stock_transaction($db,static function()use($db,$id,$work) {
+        $batch = tr_intake_load($db,$id);
+        $result = $work($batch);
+        $batch['updatedAt'] = gmdate(DATE_ATOM);
+        $db->prepare('UPDATE batches SET data=? WHERE box=?')->execute([tr_intake_json($batch),$id]);
+        return $result;
+    });
+}
+
+function tr_intake_index(array $batch,array $ref): int {
+    foreach ($batch['rows'] as $index=>$row) {
+        if ($row['id'] === ($ref['id'] ?? null)) {
+            if ($row['rev'] !== ($ref['rev'] ?? null)) throw new DomainException('Устаревшая версия строки. Обновите предпросмотр.');
+            return $index;
+        }
+    }
+    throw new DomainException('Строка не найдена.');
+}
+
+function tr_intake_validate(array $data,array $photos): array {
+    $data = tr_intake_owner_fields($data);
+    foreach (['name'=>90,'category'=>100,'brand'=>60,'pn'=>100,'execution'=>160,'title'=>100,'marketplaceTitle'=>200,
+        'identityEvidence'=>1200,'fit'=>1200,'condition'=>160,'note'=>1500,'defect'=>600,'priceBasis'=>1200,'article'=>12,'kit'=>600] as $key=>$cap) {
+        $data[$key] = tr_intake_text($data[$key] ?? null,$cap);
+    }
+    if ($data['article'] !== '' && !preg_match('/^[1-9]\d{3,4}$/D',$data['article'])) throw new DomainException('Проверьте прежний артикул.');
+    if (!is_int($data['qty']) || $data['qty']<1 || $data['qty']>100 || !is_bool($data['physical'])) {
+        throw new DomainException('Подтвердите количество до 100 единиц.');
+    }
+    if (!is_bool($data['identityConfirmed'])) throw new DomainException('Проверьте отметку идентификации.');
+    $data['action'] = tr_intake_enum($data['action'],['review','new','restore','add','exclude']);
+    $data['disposition'] = tr_intake_enum($data['disposition'],['','deferred','defect','accounted']);
+    if ($data['action']==='exclude' && $data['disposition']==='') $data['disposition']='deferred';
+    if ($data['action']!=='exclude' && $data['disposition']!=='') {
+        throw new DomainException('Явно верните позицию в обработку перед сменой складского решения.');
+    }
+    if ($data['disposition']==='defect' && $data['defect']==='') {
+        throw new DomainException('Укажите подтверждённый дефект.');
+    }
+    if ($data['package'] !== null) {
+        stock_validate_economy_package($data['package']);
+        $data['package'] = array_replace(array_fill_keys(['depth','width','height','weight'],0),$data['package']);
+    }
+    $data['ozonStandard'] = tr_intake_enum($data['ozonStandard'],['pending','allowed','excluded']);
+    $data['units'] = tr_intake_text_list($data['units'],100,160);
+    $data['photos'] = tr_intake_text_list($data['photos'],10,360);
+    $data['numbers'] = tr_intake_text_list($data['numbers'],30,100);
+    foreach ($data['photos'] as $name) if (!isset($photos[$name])) throw new DomainException('Фото отсутствует в партии.');
+    $channel = static fn($key)=>tr_intake_enum($key,TR_INTAKE_CHANNELS);
+    foreach (['channels','economyExceptions'] as $key) $data[$key] = array_values(array_unique(array_map($channel,tr_intake_list($data[$key],3))));
+    foreach (TR_INTAKE_CHANNELS as $key) {
+        $price = $data['prices'][$key] ?? null;
+        if ($price !== null && (!is_int($price) || $price<1 || $price>10000000)) throw new DomainException('Цена должна быть целым положительным числом.');
+        $data['prices'][$key] = $price;
+        $calc = $data['economy'][$key] ?? null;
+        if ($calc !== null && (!is_array($calc) || !is_numeric($calc['net'] ?? null) || !is_numeric($calc['profit'] ?? null))) {
+            throw new DomainException('Проверьте выплату и прибыль.');
+        }
+        if ($calc !== null) $data['economy'][$key] = ['net'=>(float)$calc['net'],'profit'=>(float)$calc['profit'],
+            'evidence'=>tr_intake_text($calc['evidence'] ?? '',800)];
+    }
+    foreach (TR_INTAKE_SCOPES as $key) {
+        $item = $data['checks'][$key] ?? [];
+        $data['checks'][$key] = ['status'=>tr_intake_enum($item['status'] ?? null,['pending','limited','complete']),
+            'evidence'=>tr_intake_text($item['evidence'] ?? '',800)];
+    }
+    $data['models'] = array_map(static fn($m)=>['name'=>tr_intake_text($m['name'] ?? '',160),
+        'evidence'=>tr_intake_text($m['evidence'] ?? '',800)],tr_intake_list($data['models'],40));
+    $data['sources'] = array_map(static fn($s)=>['label'=>tr_intake_text($s['label'] ?? ''),
+        'ref'=>tr_intake_text($s['ref'] ?? '',800)],tr_intake_list($data['sources'],30));
+    $data['candidates'] = array_map(static function($c) {
+        $art = tr_intake_text($c['article'] ?? '',12);
+        if (!preg_match('/^[1-9]\d{3,4}$/D',$art)) throw new DomainException('Проверьте артикул кандидата.');
+        return ['article'=>$art,'scope'=>tr_intake_enum($c['scope'] ?? null,TR_INTAKE_SCOPES),
+            'status'=>tr_intake_enum($c['status'] ?? null,['open','exact','different']),'note'=>tr_intake_text($c['note'] ?? '',800)];
+    },tr_intake_list($data['candidates'],40));
+    foreach (['checks'=>TR_INTAKE_SCOPES,'prices'=>TR_INTAKE_CHANNELS,'economy'=>TR_INTAKE_CHANNELS] as $key=>$allowed) {
+        $data[$key] = array_intersect_key($data[$key],array_flip($allowed));
+    }
+    return $data;
+}
+
+function tr_intake_price_exception(array $data,string $key): string {
+    $calc = $data['economy'][$key] ?? [];
+    if (!$calc || empty($calc['evidence'])) return 'Нет подтверждённого расчёта выплаты и прибыли.';
+    if ($calc['profit'] < 0) return 'Расчёт показывает убыток: '.number_format(-$calc['profit'],2,',',' ').' ₽.';
+    return '';
+}
+
+function tr_intake_conflict_keys(array $data,array $photos): array {
+    return [
+        'photos'=>array_map(static fn(string $name)=>$photos[$name]['id'],$data['photos']),
+        'pn'=>[batch_normalize($data['pn']).':'.batch_normalize($data['execution'])],
+        'units'=>array_map('batch_normalize',$data['units']),
+    ];
+}
+
+function tr_intake_conflict_index(array $batch): array {
+    $result=[];
+    foreach ($batch['rows'] as $position=>$row) {
+        if ($row['data']['action']==='exclude') continue;
+        foreach (tr_intake_conflict_keys($row['data'],$batch['photos']) as $kind=>$keys) {
+            foreach ($keys as $key) $result[$kind][$key][$row['id']]=$position;
+        }
+    }
+    return $result;
+}
+
+function tr_intake_reasons(array $batch,array $row,?array $conflictIndex = null): array {
+    $data = $row['data'];
+    $content = $prices = $physical = [];
+    if (!in_array($data['action'],['new','add','restore'],true)) $content[] = 'Выберите складскую операцию.';
+    if (!$data['name'] || !$data['category'] || !$data['execution'] || !$data['identityEvidence'] || !$data['photos']) {
+        $content[] = 'Уточните название, исполнение, источник и фотографии.';
+    }
+    if (!$data['models'] || array_filter($data['models'],static fn($m)=>!$m['name'] || !$m['evidence'])) $content[]='Подтвердите совместимость.';
+    $exact = $exactStock = false;
+    // Ozon content can still reach Market through the active import. Explicit item matches remain blocking below.
+    $requiredScopes = !empty($row['staged']['receiptId']) && $data['action'] === 'new' && $data['channels'] === ['ozon']
+        ? ['stock','sales','ozon','marketplace'] : TR_INTAKE_SCOPES;
+    foreach ($requiredScopes as $scope) {
+        $check = $data['checks'][$scope];
+        if ($check['status'] !== 'complete' || !$check['evidence']) $content[] = 'Завершите сверку: '.$scope.'.';
+    }
+    foreach ($data['candidates'] as $candidate) {
+        if (!$candidate['note'] || $candidate['status'] === 'open' || ($candidate['status']==='exact' && $candidate['article']!==$data['article'])) {
+            $content[] = 'Разберите совпадение '.$candidate['article'].'.';
+        }
+        if ($candidate['status']==='exact' && $candidate['article']===$data['article']) {
+            $exact = true;
+            if (in_array($candidate['scope'],['stock','sales'],true)) $exactStock = true;
+        }
+    }
+    if (($data['action']==='new' && $data['article']!=='') ||
+        (in_array($data['action'],['restore','add'],true) && !$exact)) $content[] = 'Уточните решение по прежнему артикулу.';
+    if (!$data['channels'] || (in_array('marketplace',$data['channels'],true) && !in_array('ozon',$data['channels'],true))) {
+        $content[] = 'Выберите каналы. Для Маркета нужен Ozon.';
+    }
+    if (in_array('avito',$data['channels'],true) && (!$data['title'] || mb_strlen($data['title'])>50)) $content[]='Укажите заголовок Авито до 50 знаков.';
+    if (in_array('ozon',$data['channels'],true) && (!$data['marketplaceTitle'] || $data['ozonStandard']!=='allowed' ||
+        !$data['pn'] || oz_stock_excluded($data['category'],$data['name']))) $content[]='Проверьте условия и заголовок Ozon.';
+    foreach ($data['channels'] as $key) {
+        if (empty($data['prices'][$key]) || !$data['priceBasis']) $prices[]='Укажите цену и основание: '.$key.'.';
+        $exception = tr_intake_price_exception($data,$key);
+        if ($exception !== '' && !in_array($key,$data['economyExceptions'],true)) {
+            $channel = ['avito'=>'Авито','ozon'=>'Ozon','marketplace'=>'Маркет'][$key];
+            $prices[]=$channel.' — '.$exception;
+        }
+    }
+    if (!in_array($data['action'],['new','add','restore'],true)) $physical[]='Выберите складскую операцию.';
+    if (($data['action']==='new' && $data['article']!=='') ||
+        (in_array($data['action'],['restore','add'],true) && !$exactStock)) $physical[]='Подтвердите прежний артикул по складу или истории.';
+    if ($data['checks']['stock']['status']!=='complete' || !$data['checks']['stock']['evidence']) {
+        $physical[]='Завершите складскую сверку на двойной учёт.';
+    }
+    foreach ($data['candidates'] as $candidate) {
+        if (($candidate['status']==='exact' && $candidate['article']!==$data['article']) ||
+            (in_array($candidate['scope'],['stock','sales'],true) && ($candidate['status']==='open' || !$candidate['note']))) {
+            $physical[]='Разберите складское совпадение '.$candidate['article'].'.';
+        }
+    }
+    if (!$data['name'] || !$data['category'] || !$data['identityEvidence'] || !$data['photos']) {
+        $physical[]='Уточните название, категорию, основание идентификации и фото.';
+    }
+    if (!$data['condition'] || !$data['physical']) $physical[]='Подтвердите наличие и состояние.';
+    $keys = tr_intake_conflict_keys($data,$batch['photos']);
+    $units = $keys['units'];
+    if (($units || !$data['pn'] || $data['qty']>1 || in_array($data['action'],['restore','add'],true)) &&
+        (count(array_unique($units))!==$data['qty'] || in_array('',$units,true))) $physical[]='Нужна уникальная метка каждой единицы.';
+    $conflictIndex ??= tr_intake_conflict_index($batch);
+    if ($data['action']!=='new' || !$data['pn']) $keys['pn']=[];
+    $conflicts=[];
+    foreach ($keys as $kind=>$values) {
+        foreach ($values as $key) {
+            foreach ($conflictIndex[$kind][$key] ?? [] as $id=>$position) {
+                if ((string)$id===$row['id']) continue;
+                $conflicts[$kind]=min($position,$conflicts[$kind] ?? PHP_INT_MAX);
+                break;
+            }
+        }
+    }
+    asort($conflicts,SORT_NUMERIC);
+    $messages=['photos'=>'Фото совпадает с другой строкой.','pn'=>'То же исполнение указано в другой строке.',
+        'units'=>'Метка повторяется в другой строке.'];
+    foreach ($conflicts as $kind=>$position) {
+        $physical[]=$messages[$kind];
+        if ($kind!=='units') $content[]=$messages[$kind];
+    }
+    return ['content'=>array_values(array_unique($content)),'prices'=>array_values(array_unique($prices)),'physical'=>array_values(array_unique($physical))];
+}
+
+function tr_intake_merge(array &$row,array $delta,array $photos,bool $research,bool $ownerDefect = false): bool {
+    $before = tr_intake_owner_fields($row['data']);
+    $allowed = $research ? array_diff([...TR_INTAKE_CONTENT,'prices','priceBasis','economy'],TR_INTAKE_OWNER_FIELDS) : array_keys($before);
+    $delta = array_intersect_key($delta,array_flip($allowed));
+    if ($research) {
+        if ($before['action']==='exclude') unset($delta['action'],$delta['article'],$delta['note']);
+        elseif (($delta['action'] ?? '')==='exclude') unset($delta['action']);
+    }
+    if (!$ownerDefect && isset($delta['defect']) && $delta['defect'] !== $before['defect']) throw new DomainException('Требуется явная отметка владельца о дефекте.');
+    if (isset($delta['prices']) && !is_array($delta['prices'])) throw new DomainException('Некорректные цены.');
+    if (isset($delta['prices'])) $delta['prices'] = array_replace($before['prices'],$delta['prices']);
+    $data = array_replace($before,$delta);
+    foreach ($row['priceLocks'] as $key=>$value) {
+        if ($research) $data['prices'][$key] = $value['value'];
+        elseif ($data['prices'][$key] !== $value['value']) throw new DomainException('Сначала снимите фиксацию цены этого канала.');
+    }
+    if (!isset($delta['economy'])) foreach (TR_INTAKE_CHANNELS as $channel) {
+        if ($data['prices'][$channel] !== $before['prices'][$channel]) unset($data['economy'][$channel]);
+    }
+    $data = tr_intake_validate($data,$photos);
+    foreach (['action','article','qty','pn','execution','units','condition'] as $key) {
+        if ($before['physical'] && $before[$key] !== $data[$key]) $data['physical'] = false;
+    }
+    foreach (['action','article','name','category','brand','pn','execution','disposition'] as $key) {
+        if ($before['identityConfirmed'] && $before[$key] !== $data[$key]) $data['identityConfirmed'] = false;
+    }
+    if ($data === $before) return false;
+    if ($row['staged']) {
+        $allowedChanges = $research ? TR_INTAKE_COMPATIBILITY : [...TR_INTAKE_COMPATIBILITY,
+            'title','marketplaceTitle','checks','candidates','channels','ozonStandard','prices',
+            'priceBasis','economy','economyExceptions'];
+        $unchangedBefore = array_diff_key($before,array_flip($allowedChanges));
+        $unchangedAfter = array_diff_key($data,array_flip($allowedChanges));
+        // JSON represents whole monetary amounts as integers after a round trip.
+        if ($research) $unchangedBefore['economy'] = tr_intake_validate($before,$photos)['economy'];
+        if ($unchangedBefore !== $unchangedAfter) {
+            throw new DomainException($research ? 'В принятой позиции исследование меняет только совместимость и её источники.'
+                : 'Складской учёт принятой позиции меняется складскими операциями.');
+        }
+    }
+    if (array_intersect_key($data,array_flip(TR_INTAKE_CONTENT)) !== array_intersect_key($before,array_flip(TR_INTAKE_CONTENT))) {
+        $row['contentApproval'] = null;
+    }
+    foreach (TR_INTAKE_CHANNELS as $channel) {
+        $basisChanged = $data['priceBasis'] !== $before['priceBasis'] ||
+            ($data['economy'][$channel] ?? null) != ($before['economy'][$channel] ?? null);
+        $hadException = in_array($channel,$before['economyExceptions'],true);
+        if ($basisChanged && $hadException) {
+            $data['economyExceptions'] = array_values(array_diff($data['economyExceptions'],[$channel]));
+        }
+        if ($basisChanged || $hadException !== in_array($channel,$data['economyExceptions'],true) ||
+            !in_array($channel,$data['channels'],true)) {
+            unset($row['priceLocks'][$channel]);
+        }
+    }
+    $row['data'] = $data;
+    $row['rev']++;
+    return true;
+}

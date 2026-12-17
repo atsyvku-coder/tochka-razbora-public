@@ -1,0 +1,185 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__.'/movements.php';
+require_once dirname(__DIR__).'/www/shop.invalid/sync/revision-channels.php';
+
+function revision_site_writer(): PDO {
+    $db=new PDO('sqlite:'.data_root().'/stock-data/stock.sqlite',null,null,[
+        PDO::SQLITE_ATTR_OPEN_FLAGS=>PDO::SQLITE_OPEN_READWRITE,PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC
+    ]);
+    $db->exec('PRAGMA busy_timeout=5000');
+    return $db;
+}
+
+function revision_site_key(mixed $nonce): string {
+    return is_string($nonce)&&preg_match('/^[a-f0-9]{32}$/D',$nonce)?hash('sha256','site-order/'.$nonce):'';
+}
+
+function revision_site_intent(array $arts,?int $user,mixed $postedPrices): string {
+    sort($arts,SORT_STRING);
+    $prices=is_string($postedPrices)?json_decode($postedPrices,true):[];
+    if (!is_array($prices)) $prices=[];
+    ksort($prices,SORT_STRING);
+    return hash('sha256',json_encode([$arts,$user,$prices],JSON_THROW_ON_ERROR));
+}
+
+function revision_site_receipt(PDO $db,string $key): ?array {
+    if ($key===''||!warehouse_catalog_has_table($db,'revision_site_orders')) return null;
+    $q=$db->prepare('SELECT * FROM revision_site_orders WHERE receipt=?');
+    $q->execute([$key]);
+    return $q->fetch(PDO::FETCH_ASSOC)?:null;
+}
+
+function revision_site_line(string $receipt,string $art): string {
+    return 'site-order-'.hash('sha256',$receipt.'/'.$art);
+}
+
+// The stock ledger is the authority for routed orders. Order + units are committed in ONE database.
+// shop.sqlite is a customer-facing projection; SQLite WAL does not guarantee atomic commits across attached databases.
+function revision_site_create(PDO $db,string $key,string $intent,array $order,string $revision): bool {
+    if (!revision_channel_exists($db,'revision_channel_routes')) return false;
+    return stock_transaction($db,static function()use($db,$key,$intent,$order,$revision):bool {
+        $prior=revision_site_receipt($db,$key);
+        if ($prior) {
+            if (!hash_equals($prior['intent'],$intent)) throw new DomainException('Состав повторной заявки изменился.');
+            return true;
+        }
+        $reservations=[];
+        foreach ($order['items'] as $item) {
+            $art=(string)$item['art'];
+            $pool=revision_channel_pool($db,$art,'site');
+            if ($pool===null) continue;
+            if (!$pool) throw new DomainException('Проверенный экземпляр '.$art.' уже недоступен.');
+            $id=array_key_first($pool);
+            $reservations[$art]=[$id,$pool[$id]];
+        }
+        if (!$reservations) return false;
+        if ($key==='') throw new DomainException('Обновите страницу корзины и повторите отправку.');
+        if (warehouse_catalog_revision($db)!==$revision) throw new DomainException('Данные корзины обновились. Обновите страницу.');
+        $held=[];
+        if (warehouse_catalog_has_table($db,'sale_admissions')) {
+            require_once dirname(__DIR__).'/www/shop.invalid/sync/sale-admission.php';
+            $held=sale_admission_active_articles($db);
+        }
+        foreach ($order['items'] as $item) {
+            $art=(string)$item['art'];
+            $parts=warehouse_catalog_article_rows($db,$art);
+            if (isset($held[$art]) || ($parts && array_sum(array_map('warehouse_catalog_available',$parts))===0)) {
+                throw new DomainException('Одна из деталей больше недоступна: '.$art.'.');
+            }
+        }
+        $db->exec("CREATE TABLE IF NOT EXISTS revision_site_orders(
+            receipt TEXT PRIMARY KEY, intent TEXT NOT NULL, payload TEXT NOT NULL, units TEXT NOT NULL,
+            status TEXT NOT NULL, mirrored INTEGER NOT NULL DEFAULT 0
+        ); CREATE INDEX IF NOT EXISTS revision_site_pending ON revision_site_orders(mirrored) WHERE mirrored=0");
+        $units=[];
+        $reference='web-'.substr($key,0,20);
+        $today=stock_movement_today();
+        foreach ($reservations as $art=>[$unit,$part]) {
+            $art=(string)$art;
+            $line=revision_site_line($key,$art);
+            $units[$art]=$unit;
+            $next=array_replace($part,['prevStatus'=>$part['status'],'status'=>'reserved','reservedAt'=>$today,
+                'channel'=>'Сайт','stockOrderId'=>$line,'orderShipped'=>false,'saleNote'=>'Заказ сайта '.$reference]);
+            stock_save_part($db,(string)$unit,$part,$next,'site');
+            stock_save_document($db,'stockOrders',$line,['platform'=>'site','order'=>$reference,'ref'=>$reference,
+                'created'=>$order['created'],'art'=>$art,'qty'=>1,'state'=>'reserved','partIds'=>[$unit],'error'=>'']);
+        }
+        $db->prepare("INSERT INTO revision_site_orders(receipt,intent,payload,units,status) VALUES(?,?,?,?,'new')")
+            ->execute([$key,$intent,json_encode($order,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR),json_encode($units,JSON_THROW_ON_ERROR)]);
+        return true;
+    });
+}
+
+function revision_site_project(PDO $db,PDO $shop,string $key,bool $customer=false): array {
+    // All writers acquire stock first and shop second. A retry can recover a committed reservation
+    // or an already written shop order without allocating another ID or another physical unit.
+    return stock_transaction($db,static function()use($db,$shop,$key,$customer):array {
+        $ledger=revision_site_receipt($db,$key);
+        if (!$ledger) throw new DomainException('Складская заявка отсутствует.');
+        if ($customer && $ledger['status']==='cancel') throw new DomainException('Заявка была отменена. Для нового заказа заново соберите корзину.');
+        $order=json_decode($ledger['payload'],true,32,JSON_THROW_ON_ERROR);
+        $id=stock_transaction($shop,static function()use($shop,$key,$ledger,$order):int {
+            $shop->exec('CREATE TABLE IF NOT EXISTS revision_site_receipts(receipt TEXT PRIMARY KEY,order_id INTEGER NOT NULL UNIQUE)');
+            $find=$shop->prepare('SELECT order_id FROM revision_site_receipts WHERE receipt=?');
+            $find->execute([$key]);
+            $id=$find->fetchColumn();
+            if ($id===false) {
+                $shop->prepare('INSERT INTO orders(user_id,created,items,sum,disc_pct,total,ip,status) VALUES(?,?,?,?,?,?,?,?)')
+                    ->execute([$order['user'],$order['created'],json_encode($order['items'],JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR),
+                        $order['sum'],$order['discount'],$order['total'],$order['ip'],$ledger['status']]);
+                $id=(int)$shop->lastInsertId();
+                $shop->prepare('INSERT INTO revision_site_receipts(receipt,order_id) VALUES(?,?)')->execute([$key,$id]);
+            } else {
+                $shop->prepare('UPDATE orders SET status=? WHERE id=? AND status<>?')->execute([$ledger['status'],$id,$ledger['status']]);
+            }
+            return (int)$id;
+        });
+        if (!(int)$ledger['mirrored']) $db->prepare('UPDATE revision_site_orders SET mirrored=1 WHERE receipt=?')->execute([$key]);
+        return ['ok'=>true,'id'=>$id,'items'=>$order['items']];
+    });
+}
+
+function revision_site_repeat(PDO $db,PDO $shop,string $key,string $intent): ?array {
+    $entry=revision_site_receipt($db,$key);
+    if (!$entry) return null;
+    if (!hash_equals($entry['intent'],$intent)) throw new DomainException('Состав повторной заявки изменился.');
+    return revision_site_project($db,$shop,$key,true);
+}
+
+function revision_site_recover(PDO $db,PDO $shop): void {
+    if (!warehouse_catalog_has_table($db,'revision_site_orders')) return;
+    $due=$db->query('SELECT receipt FROM revision_site_orders WHERE mirrored=0 ORDER BY rowid LIMIT 20')->fetchAll(PDO::FETCH_COLUMN);
+    foreach ($due as $key) revision_site_project($db,$shop,$key);
+}
+
+function revision_site_recover_local(): void {
+    try {
+        $reader=warehouse_catalog_reader();
+        if (!$reader||!warehouse_catalog_has_table($reader,'revision_site_orders')||
+            !$reader->query('SELECT 1 FROM revision_site_orders WHERE mirrored=0 LIMIT 1')->fetchColumn()) return;
+        revision_site_recover(revision_site_writer(),db());
+    } catch (Throwable $e) { error_log('site orders: pending order projection will be retried'); }
+}
+
+function revision_site_key_for_order(PDO $shop,int $id): ?string {
+    if (!warehouse_catalog_has_table($shop,'revision_site_receipts')) return null;
+    $lookup=$shop->prepare('SELECT receipt FROM revision_site_receipts WHERE order_id=?');
+    $lookup->execute([$id]);
+    $key=$lookup->fetchColumn();
+    return $key===false?null:(string)$key;
+}
+
+function revision_site_status(PDO $db,PDO $shop,int $id,string $status): bool {
+    $key=revision_site_key_for_order($shop,$id);
+    if ($key===null) return false;
+    stock_transaction($db,static function()use($db,$key,$status):void {
+        $entry=revision_site_receipt($db,$key);
+        if (!$entry) throw new DomainException('Связь заявки со складом требует проверки.');
+        if ($entry['status']===$status) return;
+        if ($entry['status']!=='new'||!in_array($status,['done','cancel'],true)) throw new DomainException('Завершённое движение требует отдельного оформления возврата.');
+        $units=json_decode($entry['units'],true,32,JSON_THROW_ON_ERROR);
+        foreach ($units as $art=>$uid) {
+            $lineId=revision_site_line($key,(string)$art);
+            $o=warehouse_catalog_document($db,'stockOrders',$lineId);
+            $p=warehouse_catalog_document($db,'parts',$uid);
+            if (($o['state']??'')!=='reserved'||($o['partIds']??null)!==[$uid]||($p['stockOrderId']??'')!==$lineId||
+                ($p['status']??'')!=='reserved'||!empty($p['orderShipped'])) throw new DomainException('Резерв заявки изменился. Проверьте экземпляр '.$art.'.');
+            if ($status==='done') {
+                $next=array_replace($p,['status'=>'sold','soldAt'=>stock_movement_today(),'orderShipped'=>true,
+                    'reservedAt'=>'','pricePending'=>true]);
+                $o['state']='sold';
+            } else {
+                $next=array_replace(stock_clear_sale($p),['status'=>stock_back_status($p)]);
+                $o['state']='cancelled';
+            }
+            stock_save_part($db,$uid,$p,$next,'site');
+            stock_save_document($db,'stockOrders',$lineId,$o);
+        }
+        $db->prepare('UPDATE revision_site_orders SET status=?,mirrored=0 WHERE receipt=?')->execute([$status,$key]);
+    });
+    revision_site_project($db,$shop,$key);
+    return true;
+}

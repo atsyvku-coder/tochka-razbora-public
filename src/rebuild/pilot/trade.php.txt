@@ -1,0 +1,162 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild\Pilot;
+
+use DomainException;
+use PDO;
+use function Rebuild\{claimOrderUnit,field,inspectReturn,inspectionBox,inspectionResult,movement,one,orders,scanId,sell,sql};
+
+function upgradeTrade(PDO $db): void
+{
+    // Only on a new pilot copy. Local reservations and direct sales have no marketplace listing.
+    if (one($db,'SELECT 1 FROM orders LIMIT 1')) throw new DomainException('Нужен снимок без операций.');
+    $db->exec(<<<'SQL'
+        ALTER TABLE orders DROP COLUMN listing_id;
+        ALTER TABLE orders ADD COLUMN listing_id TEXT REFERENCES listings;
+        ALTER TABLE return_parcels ADD COLUMN sale_id INTEGER REFERENCES sales;
+        CREATE UNIQUE INDEX direct_return ON return_parcels(sale_id) WHERE sale_id IS NOT NULL;
+        CREATE INDEX unit_sales ON sale_units(unit_id,movement_id);
+        CREATE TABLE pilot_receipts(
+            unit_id TEXT PRIMARY KEY REFERENCES units,
+            stock_order_id TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK(outcome IN ('good','defect','writeoff')),
+            note TEXT NOT NULL,
+            to_box TEXT REFERENCES boxes,
+            received_at INTEGER NOT NULL
+        );
+        SQL);
+}
+
+function localOrder(PDO $db, array $unit, ?int $sale=null): string
+{
+    $id = 'order-'.bin2hex(random_bytes(8));
+    $number = $sale ?? $db->query("SELECT count(*)+1 FROM orders WHERE channel='local'")->fetchColumn();
+    sql($db,"INSERT INTO orders(id,channel,account,external_id,art,qty,state,units,picked,created_at)
+             VALUES(?,?,'pilot',?,?,1,?,?,'[]',?)",[
+        $id,$sale===null ? 'local' : 'direct',(string)$number,$unit['art'],$sale===null ? 'reserved' : 'sold',
+        json_encode([$unit['id']],JSON_THROW_ON_ERROR),time(),
+    ]);
+    return $id;
+}
+
+function directReturn(PDO $db, array $unit, array $command): array
+{
+    $sale = $command['sale_id'] ?? null;
+    $id = $unit['id'];
+    $latest = one($db,'SELECT su.sale_id FROM sale_units su JOIN sales s ON s.id=su.sale_id
+        WHERE su.unit_id=? AND s.art=? ORDER BY su.movement_id DESC LIMIT 1',[$id,$unit['art']]);
+    if ($unit['status']!=='sold' || $unit['order_id']!==null || !is_int($sale) ||
+        ($latest['sale_id'] ?? null)!==$sale || one($db,'SELECT 1 FROM return_parcels WHERE sale_id=?',[$sale])) {
+        throw new DomainException('Проверьте последнюю продажу этого экземпляра и её возврат.');
+    }
+    $reason = field($command,'note',300);
+    // The core associates returns with orders. This link never repeats the sale or its movement.
+    $order = localOrder($db,$unit,$sale);
+    sql($db,"UPDATE units SET order_id=? WHERE id=? AND order_id IS NULL AND status='sold'",[$order,$id]);
+    $result = orders($db,['action'=>'request_return','order_id'=>$order,'unit_ids'=>[$id],'reason'=>$reason]);
+    sql($db,'UPDATE return_parcels SET sale_id=?, delivery_status=NULL WHERE id=?',[$sale,$result['return_id']]);
+    return $result;
+}
+
+function returnCondition(string $outcome): string
+{
+    return match ($outcome) {
+        'good'=>'Исправен',
+        'defect'=>'С дефектом',
+        'writeoff'=>'Непригоден',
+    };
+}
+
+function receiveDirect(PDO $db, array $unit, array $command): array
+{
+    $id = $command['return_id'] ?? null;
+    $order = one($db,"SELECT * FROM orders WHERE id=? AND channel='direct' AND state='returning'",[$unit['order_id']]);
+    $parcel = is_int($id) ? one($db,"SELECT * FROM return_parcels WHERE id=? AND order_id=?
+        AND sale_id IS NOT NULL AND status='awaiting'",[$id,$unit['order_id']]) : null;
+    if (!$order || !$parcel || $unit['status']!=='returning') {
+        throw new DomainException('Этот возврат уже завершён или не связан с выбранным QR.');
+    }
+    $order['received'] = json_decode($order['received'],true,flags:JSON_THROW_ON_ERROR);
+    inspectReturn($db,$order,$parcel,$command,immediate:true);
+    sql($db,'UPDATE pilot_units SET confirmed_at=?, condition=? WHERE unit_id=?',
+        [time(),returnCondition(field($command,'outcome')),$unit['id']]);
+    return ['return_id'=>$id];
+}
+
+function receiveHistorical(PDO $db, string $id, array $command): array
+{
+    $order = field($command,'stock_order_id');
+    // The article may have several unrelated orders. Require the exact link in both directions.
+    $matches = sql($db,"SELECT r.art,r.hold FROM pilot_records r
+        JOIN pilot_orders o ON o.art=r.art AND json_extract(o.stock,'$.id')=json_extract(r.source,'$.stockOrderId')
+        WHERE r.id=? AND r.qr=? AND r.status='returning' AND r.qty=1
+          AND json_extract(o.stock,'$.id')=? AND json_extract(o.stock,'$.state')='returning'
+          AND json_type(o.stock,'$.partIds')='array'
+          AND EXISTS (SELECT 1 FROM json_each(o.stock,'$.partIds') p WHERE p.type='text' AND p.value=r.id)
+          AND NOT EXISTS (SELECT 1 FROM units WHERE id=r.id)
+          AND NOT EXISTS (SELECT 1 FROM pilot_units WHERE record_id=r.id) LIMIT 2",
+        [$id,'TR1U'.$id,$order])->fetchAll();
+    if (($command['version'] ?? null)!==0 || count($matches)!==1) {
+        throw new DomainException('Проверьте исходный заказ, QR и наличие уже принятого возврата.');
+    }
+    [$outcome,$note,$box] = inspectionResult($db,$command,requireNote:true);
+    $record = $matches[0];
+    $writeoff = $outcome==='writeoff';
+    $now = time();
+    // Adopt the existing identity only at physical receipt. No new sale, order or QR.
+    sql($db,"INSERT INTO units(id,art,box_id,status,defect,source) VALUES(?,?,?,?,?,'Возврат по исходному заказу')",
+        [$id,$record['art'],$box ?? inspectionBox($db),$writeoff ? 'written_off' : 'free',$outcome==='defect' ? $note : '']);
+    sql($db,'INSERT INTO pilot_units(unit_id,record_id,confirmed_at,hold,condition) VALUES(?,?,?,?,?)',
+        [$id,$id,$now,$record['hold'] ?? 0,returnCondition($outcome)]);
+    sql($db,'INSERT INTO pilot_receipts(unit_id,stock_order_id,outcome,note,to_box,received_at) VALUES(?,?,?,?,?,?)',
+        [$id,$order,$outcome,$note,$box,$now]);
+    movement($db,$id,$writeoff ? 'writeoff' : 'receive',$writeoff ? $note : "$box · $note");
+    return ['unit_id'=>$id,'art'=>$record['art'],'stock_order_id'=>$order];
+}
+
+// Called inside the same command transaction as the audit log and idempotency key.
+function trade(PDO $db, array $command): array
+{
+    $id = scanId($command,'unit_id');
+    $action = $command['action'];
+    if ($action==='receive') {
+        if (($command['received'] ?? null)!==true || field($command,'scan',132)!=='TR1U'.$id) {
+            throw new DomainException('Подтвердите получение и отсканируйте QR возвращённой детали.');
+        }
+        if (isset($command['stock_order_id']) === isset($command['return_id'])) {
+            throw new DomainException('Выберите один возврат для приёмки.');
+        }
+        if (isset($command['stock_order_id'])) return receiveHistorical($db,$id,$command);
+    }
+    $unit = one($db,'SELECT * FROM pilot_stock WHERE id=?',[$id]);
+    if (!$unit || $unit['confirmed_at']===null || $unit['version']!==($command['version'] ?? null)) {
+        throw new DomainException('Проверьте физическое наличие и обновите данные экземпляра.');
+    }
+    $result = ['unit_id'=>$id,'art'=>$unit['art']];
+    if ($action==='request_return') return $result + directReturn($db,$unit,$command);
+    if ($action==='receive') return $result + receiveDirect($db,$unit,$command);
+    if ($action==='cancel') {
+        $order = field($command,'order_id');
+        if ($unit['status']!=='reserved' || $unit['order_id']!==$order ||
+            !one($db,"SELECT 1 FROM orders WHERE id=? AND channel='local' AND state='reserved'
+                 AND qty=1 AND json_array_length(units)=1 AND json_extract(units,'$[0]')=?",[$order,$id])) {
+            throw new DomainException('Нет действующего местного резерва для этого QR.');
+        }
+        return $result + orders($db,['action'=>'cancel','order_id'=>$order,'note'=>field($command,'note',300)]);
+    }
+    if ($unit['available']!==1) throw new DomainException('Этот экземпляр нельзя продать или зарезервировать.');
+    if ($action==='reserve') {
+        $order = localOrder($db,$unit);
+        claimOrderUnit($db,$order,$unit['art'],$id,field($command,'note',300,false));
+        return $result + ['order_id'=>$order];
+    }
+    if ($action==='sell') {
+        return $result + sell($db,[
+            'units'=>[['unit_id'=>$id,'version'=>$unit['version']]],
+            'price_kopecks'=>$command['price_kopecks'] ?? null,
+            'payment'=>$command['payment'] ?? null,'note'=>$command['note'] ?? '',
+        ]);
+    }
+    throw new DomainException('Неизвестная операция с экземпляром.');
+}

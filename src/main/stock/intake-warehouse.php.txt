@@ -1,0 +1,358 @@
+<?php
+declare(strict_types=1);
+
+function intake_check_orders(PDO $db, string $article): void {
+    [$rows, $orders, $links] = batch_article_scope($db, [['art'=>$article]]);
+    if (batch_active_order($orders[$article] ?? [])) throw new DomainException('У артикула есть незавершённый заказ или возврат.');
+    foreach ($rows[$article] ?? [] as $part) {
+        if (in_array($part['status'] ?? '', ['reserved','returning'], true)) throw new DomainException('У артикула есть резерв или возврат.');
+    }
+    if (!empty($links[$article]['pending_stocks']) || !empty($links[$article]['pending_events'])) {
+        throw new DomainException('У артикула есть незавершённая синхронизация.');
+    }
+}
+
+function intake_check_restoration(PDO $db, string $article, array $bindings): void {
+    foreach (['ozon_pid'=>'ozonPid','ym_sku'=>'ymSku','avito'=>'avitoId'] as $field=>$partField) {
+        $id = (string)($bindings[$field] ?? '');
+        if ($id === '') continue;
+        foreach ([jload('map'), stock_listing_bindings_read()] as $registry) {
+            foreach ($registry as $art=>$record) {
+                if (!is_array($record) || empty($record[$field])) continue;
+                if (((string)$art === $article && (string)$record[$field] !== $id) ||
+                    ((string)$art !== $article && (string)$record[$field] === $id)) {
+                    throw new DomainException('Историческая привязка конфликтует с текущей картой.');
+                }
+            }
+        }
+        $query = $db->prepare("SELECT 1 FROM docs WHERE collection='parts'
+            AND CAST(json_extract(data,?) AS TEXT)=? AND COALESCE(CAST(json_extract(data,'$.art') AS TEXT),'')<>? LIMIT 1");
+        $query->execute(['$.'.$partField,$id,$article]);
+        if ($query->fetchColumn()) throw new DomainException('Историческая привязка используется другим артикулом.');
+    }
+}
+
+function intake_stage(PDO $db, array $job, ?array $plan = null): array {
+    if ($plan === null && $job['data']['action'] === 'new' &&
+        !warehouse_catalog_document($db,'batchPreparations','batch-'.$job['key'])) {
+        $plan = stock_article_preflight($db,1);
+    }
+    return stock_transaction($db, static function () use ($db, $job, $plan) {
+        $statement = $db->prepare('SELECT data FROM batches WHERE box=?');
+        $statement->execute([$job['box']]);
+        $raw = $statement->fetchColumn();
+        $statement->closeCursor();
+        if ($raw === false) throw new DomainException('Партия не найдена.');
+        $batch = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+        foreach ($batch['rows'] as $index=>$row) {
+            if ($row['id'] !== $job['row']) continue;
+            if (defined('INTAKE_WEB')) $row['data'] = tr_intake_owner_fields($row['data']);
+            if ($row['rev'] !== $job['rev'] || $row['data'] !== $job['data'] ||
+                (!defined('INTAKE_WEB') && empty($row['contentApproval']))) {
+                throw new DomainException('Версия карточки изменилась.');
+            }
+            foreach (defined('INTAKE_WEB') ? [] : $row['data']['channels'] as $channel) {
+                if (($row['priceLocks'][$channel]['value'] ?? null) !== $row['data']['prices'][$channel]) {
+                    throw new DomainException('Цена площадки не согласована.');
+                }
+            }
+            if ($row['staged']) return $row['staged'];
+            if (defined('INTAKE_WEB')) {
+                $errors = tr_intake_reasons($batch,$row)['physical'];
+                if ($errors) throw new DomainException(implode(' ',$errors));
+                $job['approvedPrices'] = array_map(static fn($lock) => $lock['value'],$row['priceLocks']);
+            }
+            if ($row['data']['qty'] > 100) throw new DomainException('За одну операцию можно принять до 100 единиц строки.');
+            $receipt = batch_store_row($db, $job, $plan);
+            $receipt['channels'] = $row['data']['channels'];
+            $receipt['condition'] = $row['data']['condition'];
+            $receipt['observedAt'] = gmdate(DATE_ATOM);
+            stock_save_document($db, 'batchPreparations', $receipt['receiptId'], $receipt);
+            $db->prepare("UPDATE batches SET data=json_set(data,?,json(?),'$.updatedAt',?) WHERE box=?")->execute([
+                '$.rows['.$index.'].staged', json_encode($receipt, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                gmdate(DATE_ATOM), $job['box'],
+            ]);
+            return $receipt;
+        }
+        throw new DomainException('Строка не найдена.');
+    });
+}
+
+function intake_receipt(PDO $db, string $id): array {
+    if (!preg_match('~^batch-[a-f0-9]{64}$~D', $id)) throw new DomainException('Некорректная квитанция.');
+    $receipt = warehouse_catalog_document($db, 'batchPreparations', $id);
+    if (empty($receipt['units'])) throw new DomainException('Готовые единицы не найдены.');
+    return $receipt;
+}
+
+function intake_attach(PDO $db, array $receipt, string $place): array {
+    if (($receipt['ledger'] ?? null) !== null) {
+        if ($receipt['placeId'] !== $place) throw new DomainException('Единицы уже в ведомости другой коробки.');
+        return $receipt;
+    }
+    if ((stock_place_row($db, $place)['kind'] ?? '') !== 'box') throw new DomainException('Выберите постоянную коробку из справочника.');
+    batch_schema($db);
+    $ledger = batch_open_box($db,$place);
+    if ($ledger && (($ledger['intakeBox'] ?? '') !== $receipt['box'] || $ledger['box'] !== $place || $ledger['state'] !== 'applied')) {
+        throw new DomainException('Завершите открытую ведомость перед открытием другой.');
+    }
+    foreach ($receipt['units'] as $id) {
+        intake_guard_physical($db,$id);
+        $unit = warehouse_catalog_document($db, 'parts', $id);
+        if (($unit['intakeReceipt'] ?? '') !== $receipt['receiptId'] || ($unit['qty'] ?? 0) !== 1 || ($unit['status'] ?? '') !== 'stock'
+            || !empty($unit['placeId']) || !empty($unit['location'])) throw new DomainException('Учёт или адрес единицы изменился.');
+    }
+    $ledger ??= ['id'=>bin2hex(random_bytes(16)), 'version'=>0, 'state'=>'applied', 'box'=>$place,
+        'intakeBox'=>$receipt['box'], 'appliedAt'=>gmdate('c'), 'units'=>[], 'scannedUnits'=>[]];
+    $ledger['units'] = array_values(array_unique([...$ledger['units'], ...$receipt['units']]));
+    batch_save($db, $ledger);
+    $receipt['ledger'] = $ledger['id'];
+    $receipt['placeId'] = $place;
+    stock_save_document($db, 'batchPreparations', $receipt['receiptId'], $receipt);
+    return $receipt;
+}
+
+function intake_scanned_place(array $receipt, ?array $legacy, string $unit): string {
+    if (isset($receipt['ledger'])) {
+        return in_array($unit,$legacy['scannedUnits'] ?? [],true) ? ($receipt['placeId'] ?? '') : '';
+    }
+    return $receipt['placements'][$unit]['placeId'] ?? '';
+}
+
+function intake_guard_physical(PDO $db,string $unit,string $except=''): void {
+    if (!warehouse_catalog_has_table($db,'stock_revision_batches')) return;
+    $active=$db->prepare("SELECT 1 FROM stock_revision_batches b,json_each(b.data,'$.rows') r
+        WHERE b.state<>'closed' AND b.id<>? AND (r.key=? OR json_extract(r.value,'$.alias')=?) LIMIT 1");
+    $active->execute([$except,$unit,$unit]);
+    if ($active->fetchColumn()) throw new DomainException('Эта единица уже в открытой ревизии коробки.');
+}
+
+function intake_place_unit(PDO $db,string $receiptId,string $unit,string $target): array {
+    return stock_transaction($db,static fn()=>intake_place_locked($db,$receiptId,$unit,$target));
+}
+
+// Called only inside the receiving or physical-count transaction.
+function intake_place_locked(PDO $db,string $receiptId,string $unit,string $target,string $batchId=''): array {
+        intake_guard_physical($db,$unit,$batchId);
+        $receipt = intake_receipt($db,$receiptId);
+        if (!in_array($unit,$receipt['units'],true)) throw new DomainException('Единицы нет в квитанции.');
+        if ((stock_place_row($db,$target)['kind'] ?? '')!=='box') throw new DomainException('Выберите постоянную коробку из справочника.');
+        if (isset($receipt['ledger'])) {
+            if ($batchId!=='') throw new DomainException('Завершите прежнюю ведомость приёмки этой единицы.');
+            if ($receipt['placeId']!==$target) throw new DomainException('Единица уже в ведомости другой коробки.');
+            $legacy = batch_load($db,$receipt['ledger']);
+            if (!$legacy) throw new DomainException('Ведомость единицы не найдена.');
+            return batch_scan($db,$legacy,'TR1U'.$unit);
+        }
+
+        $part = warehouse_catalog_document($db,'parts',$unit);
+        if (($part['intakeReceipt'] ?? '')!==$receiptId || ($part['qty'] ?? 0)!==1 ||
+            ($part['status'] ?? '')!=='stock' || empty($part['hold']) || !empty($part['orderShipped'])) {
+            throw new DomainException('Складская единица изменилась. Сверьте её состояние.');
+        }
+        $current = $part['placeId'] ?? '';
+        $assigned = intake_scanned_place($receipt,null,$unit);
+        $address = stock_place_label($db,$target);
+        if ($assigned) {
+            if ($assigned!==$target || $current!==$target || empty($part['location'])) {
+                throw new DomainException('Адрес изменился. Откройте складское перемещение.');
+            }
+            return ['scan'=>['state'=>'duplicate','address'=>$address,'id'=>$unit]];
+        }
+        if ($current || !empty($part['location'])) throw new DomainException('У единицы уже есть адрес. Сверьте складскую запись.');
+
+        if (warehouse_catalog_has_table($db,'stock_revision_batches')) {
+            $active = $db->prepare("SELECT 1 FROM stock_revision_batches b
+                JOIN json_each(b.data,'$.units') u ON u.value=?
+                WHERE b.state<>'closed' LIMIT 1");
+            $active->execute([$unit]);
+            $conflict = $active->fetchColumn();
+            $active->closeCursor();
+            if ($conflict) throw new DomainException('Эта единица уже в открытой ведомости.');
+        }
+        $next = stock_place_bind_part($db,array_replace($part,['placeId'=>$target]));
+        stock_guard_part_edit($db,$part,$next);
+        stock_save_part($db,$unit,$part,$next,'owner');
+        $receipt['placements'][$unit] = ['placeId'=>$target,'at'=>gmdate(DATE_ATOM)];
+        stock_save_document($db,'batchPreparations',$receiptId,$receipt);
+        return ['scan'=>['state'=>'placed','address'=>$address,'id'=>$unit]];
+}
+
+function intake_bindings(PDO $db, array $receipt): array {
+    $article = $receipt['article'];
+    $parts = warehouse_catalog_article_rows($db, $article);
+    $map = jload('map')[$article] ?? [];
+    $old = stock_listing_bindings_read()[$article] ?? [];
+    $bindings = [];
+    foreach (['avito'=>['avito','avitoId'], 'ozon'=>['ozon_pid','ozonPid'], 'marketplace'=>['ym_sku','ymSku']] as $channel=>[$field,$partField]) {
+        $values = [$map[$field] ?? '', $old[$field] ?? '', $receipt['bindings'][$field] ?? ''];
+        foreach ($parts as $part) $values[] = $part[$partField] ?? '';
+        $values = array_values(array_unique(array_filter(array_map('strval',$values))));
+        if (count($values) > 1) throw new DomainException('Обнаружены разные привязки одного канала.');
+        if ($values) $bindings[$channel] = $values[0];
+    }
+    return $bindings;
+}
+
+function intake_reasons(PDO $db, array $receipt, string $unitId): array {
+    $unit = warehouse_catalog_document($db,'parts',$unitId);
+    if (isset($receipt['admitted'][$unitId])) {
+        return warehouse_catalog_available($unit) > 0 ? [] : ['После допуска изменились адрес, состояние или доступность единицы. Проверьте складскую запись.'];
+    }
+    $ledger = isset($receipt['ledger']) ? batch_load($db,$receipt['ledger']) : null;
+    $reasons = [];
+    $place = intake_scanned_place($receipt,$ledger,$unitId);
+    if ($place==='' || (stock_place_row($db,$place)['kind'] ?? '')!=='box' ||
+        ($unit['placeId'] ?? '')!==$place || empty($unit['location'])) $reasons[] = 'Подтвердите адрес сканом этой единицы.';
+    if (($unit['intakeReceipt'] ?? '') !== $receipt['receiptId'] || empty($receipt['observedAt']) ||
+        ($unit['qty'] ?? 0) !== 1 || empty($unit['intakeIdentityReviewed'])) $reasons[] = 'Наличие и состояние единицы требуют повторной сверки.';
+    if (($unit['status'] ?? '') !== 'stock' || empty($unit['hold']) || empty($unit['condition']) ||
+        $unit['condition'] !== $receipt['condition'] || !empty($unit['orderShipped']) ||
+        (!empty($unit['grade']) && (int)$unit['grade'] <= 2) ||
+        preg_match('~неисправ|нерабоч|брак|сломан|плох|на запчасти~iu', (string)($unit['condition'] ?? ''))) {
+        $reasons[] = 'Состояние, удержание или движение единицы изменилось.';
+    }
+    try { intake_check_orders($db, $receipt['article']); }
+    catch (DomainException $error) { $reasons[] = $error->getMessage(); }
+    try {
+        $bindings = intake_bindings($db,$receipt);
+        $channels = array_unique([...$receipt['channels'], ...array_keys($bindings)]);
+        foreach ($channels as $channel) {
+            $check = $receipt['checks'][$channel] ?? [];
+            if (empty($check['ready']) || empty($check['binding']) ||
+                (isset($bindings[$channel]) && $check['binding'] !== $bindings[$channel])) {
+                $reasons[] = 'Ожидает проверки привязки и состояния канала: ' . $channel . '.';
+            }
+        }
+        if (in_array('ozon',$channels,true) && empty($receipt['checks']['marketplace']['ready'])) {
+            $reasons[] = 'Ozon удержан до проверки Маркета и маршрута остатков.';
+        }
+    } catch (DomainException $error) { $reasons[] = $error->getMessage(); }
+    return $reasons;
+}
+
+function intake_admit(PDO $db, array $receipt, string $unitId): array {
+    if (!in_array($unitId, $receipt['units'], true)) throw new DomainException('Этой единицы нет в квитанции.');
+    if (isset($receipt['admitted'][$unitId])) return $receipt;
+    $reasons = intake_reasons($db,$receipt,$unitId);
+    if ($reasons) throw new DomainException(implode(' ', $reasons));
+    $part = warehouse_catalog_document($db,'parts',$unitId);
+    $admission = ['at'=>gmdate(DATE_ATOM),'placeId'=>$part['placeId'],'condition'=>$part['condition'],
+        'channels'=>array_keys(array_filter($receipt['checks'],static fn($check) => !empty($check['ready'])))];
+    $update = ['hold'=>false,'intakeSaleApproval'=>$admission];
+    if (isset($receipt['approvedPrices'])) {
+        $prices = $receipt['approvedPrices'];
+        $update += ['price'=>$prices['avito'] ?? '', 'batchPrices'=>$prices, 'intakePricing'=>['approved'=>$prices]];
+    }
+    stock_save_part($db,$unitId,$part,array_replace($part,$update),'batch-admission-local');
+    $receipt['admitted'][$unitId] = $admission;
+    stock_save_document($db,'batchPreparations',$receipt['receiptId'],$receipt);
+    return $receipt;
+}
+
+function intake_info(PDO $db, array $receipts): array {
+    $result = [];
+    $map = stock_place_map($db);
+    foreach ($receipts as $id) {
+        $receipt = intake_receipt($db,$id);
+        $ledger = isset($receipt['ledger']) ? batch_load($db,$receipt['ledger']) : null;
+        $result[$id] = [
+            'ledger'=>$receipt['ledger'] ?? null, 'placeId'=>$receipt['placeId'] ?? null,
+            'checks'=>$receipt['checks'], 'admitted'=>array_values(array_filter(array_keys($receipt['admitted']),
+                static fn($unit)=>warehouse_catalog_available(warehouse_catalog_document($db,'parts',$unit)) > 0)),
+            'units'=>array_map(static function (string $unit) use ($db,$receipt,$ledger) {
+                $part = warehouse_catalog_document($db,'parts',$unit);
+                return ['id'=>$unit,'address'=>$part['location'] ?? '', 'scanned'=>intake_scanned_place($receipt,$ledger,$unit)!=='',
+                    'reasons'=>intake_reasons($db,$receipt,$unit)];
+            },$receipt['units']),
+        ];
+    }
+    $places = [];
+    foreach ($map as $id=>$item) {
+        if (($item['kind'] ?? '') === 'box') $places[] = ['id'=>$id,'label'=>stock_place_label($db,$id)];
+    }
+    return ['progress'=>$result,'places'=>$places];
+}
+
+function intake_operation(PDO $db, string $mode, array $input): array {
+    if (defined('INTAKE_WEB') && !in_array($mode,['attach-units','scan-unit','close-placement'],true)) {
+        throw new DomainException('Операция недоступна в кабинете.');
+    }
+    if ($mode === 'cabinet-init') {
+        if (!warehouse_catalog_document($db,'places','intake-box1')) stock_apply_changes([
+            ['op'=>'set','collection'=>'places','id'=>'intake-rack','data'=>['kind'=>'rack','title'=>'Стеллаж','code'=>'R1','parentId'=>'']],
+            ['op'=>'set','collection'=>'places','id'=>'intake-shelf','data'=>['kind'=>'shelf','title'=>'Полка','code'=>'S1','parentId'=>'intake-rack']],
+            ['op'=>'set','collection'=>'places','id'=>'intake-box1','data'=>['kind'=>'box','title'=>'Складская коробка','code'=>'Z900','parentId'=>'intake-shelf']],
+            ['op'=>'set','collection'=>'places','id'=>'intake-box2','data'=>['kind'=>'box','title'=>'Вторая коробка','code'=>'Z901','parentId'=>'intake-shelf']],
+            ['op'=>'set','collection'=>'donors','id'=>'intake-stock','data'=>['name'=>'Синтетическое поступление','status'=>'work']],
+        ]);
+        return ['ok'=>true];
+    }
+    if ($mode === 'cabinet-docs') {
+        $rows = $db->query("SELECT collection,id,data FROM docs WHERE collection NOT LIKE 'batch%' ORDER BY collection,id")->fetchAll();
+        foreach ($rows as &$row) {
+            $row['version'] = hash('sha256',$row['data']);
+            $row['data'] = json_decode($row['data'],true,64,JSON_THROW_ON_ERROR);
+        }
+        return ['documents'=>$rows,'photos'=>(object)stock_photo_catalog($rows),'marketplace_quantities'=>(object)[],
+            'managed_articles'=>[]];
+    }
+    if ($mode === 'progress') return intake_info($db,$input['ids'] ?? []);
+    if ($mode === 'workflow-bulk') {
+        if (!in_array($input['mode'] ?? '', ['attach-units','fixture-channel','admit-unit'],true)) {
+            throw new DomainException('Операция недоступна для группы.');
+        }
+        $result = ['done'=>[],'errors'=>[]];
+        foreach ($input['jobs'] as $entry) {
+            try {
+                intake_operation($db,$input['mode'],$entry);
+                $result['done'][] = ['id'=>$entry['id'],'unit'=>$entry['unit'] ?? null];
+            } catch (DomainException | InvalidArgumentException $error) {
+                $result['errors'][] = ['id'=>$entry['id'],'error'=>$error->getMessage()];
+            }
+        }
+        return $result;
+    }
+    if ($mode === 'print-labels') {
+        $pdf = base64_decode($input['pdf'],true);
+        if ($pdf === false || strlen($pdf) > 8 * 1024 * 1024) throw new DomainException('Неверный размер PDF.');
+        return revision_print_enqueue(revision_print_db(),$input['job'],$pdf);
+    }
+    if ($mode === 'scan-unit') {
+        $receipt = intake_receipt($db,$input['receipt']);
+        $ledger = isset($receipt['ledger']) ? batch_load($db,$receipt['ledger']) : null;
+        if (!$ledger) throw new DomainException('Сначала присоедините готовые единицы к ведомости.');
+        $code = trim((string)$input['code']);
+        if ($code !== 'TR1P'.$ledger['box'] &&
+            (!str_starts_with($code,'TR1U') || !in_array(substr($code,4),$receipt['units'],true))) {
+            throw new DomainException('Этот QR относится к другой позиции или коробке.');
+        }
+        return batch_operation($db,['action'=>'scan','id'=>$ledger['id'],'version'=>$ledger['version'],'code'=>$code]);
+    }
+    if ($mode === 'close-placement') return stock_transaction($db, static function () use ($db,$input) {
+        $ledger = batch_load($db);
+        if (!$ledger || ($ledger['intakeBox'] ?? '') !== $input['box']) throw new DomainException('Ведомость партии не открыта.');
+        if ($ledger['state'] === 'closed') return ['closed'=>true];
+        if (count(batch_placement($db,$ledger)['placed']) !== count($ledger['units']) ||
+            count($ledger['scannedUnits'] ?? []) !== count($ledger['units'])) throw new DomainException('Разместите все единицы ведомости.');
+        $ledger['state'] = 'closed';
+        $ledger['closedAt'] = gmdate('c');
+        batch_save($db,$ledger);
+        return ['closed'=>true];
+    });
+    return stock_transaction($db, static function () use ($db,$mode,$input) {
+        $receipt = intake_receipt($db,$input['receipt']);
+        if ($mode === 'attach-units') return intake_attach($db,$receipt,$input['placeId']);
+        if ($mode === 'admit-unit') return intake_admit($db,$receipt,$input['unit']);
+        if ($mode === 'fixture-channel') {
+            if (!in_array($input['channel'] ?? '', ['avito','ozon','marketplace'],true) ||
+                !is_bool($input['ready'] ?? null)) throw new DomainException('Укажите канал и статус на стенде.');
+            $channel = $input['channel'];
+            $binding = intake_bindings($db,$receipt)[$channel] ?? 'FIXTURE-' . $receipt['article'] . '-' . $channel;
+            $receipt['checks'][$channel] = ['ready'=>$input['ready'],'binding'=>$binding,'at'=>gmdate('c')];
+            stock_save_document($db,'batchPreparations',$receipt['receiptId'],$receipt);
+            return $receipt;
+        }
+        throw new DomainException('Неизвестная операция кабинета.');
+    });
+}

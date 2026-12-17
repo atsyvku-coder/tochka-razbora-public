@@ -1,0 +1,84 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__.'/revision-channels-evidence.php';
+require_once __DIR__.'/revision-avito-article.php';
+
+// Exact seller key, not a normalized title or a number taken from the request.
+const REVISION_OZON_SELLER='9900001';
+
+function revision_positive_id(mixed $v): bool {
+    return (is_string($v) || is_int($v)) && (int)$v>0 && (string)(int)$v===(string)$v;
+}
+
+function revision_ozon_proof(array $item,array $config): array {
+    $seller=(string)($config['ozon_client']??'');
+    if ($seller!==REVISION_OZON_SELLER || (string)($item['seller_id']??$seller)!==$seller ||
+        (string)($item['client_id']??$seller)!==$seller) throw new DomainException('Другой кабинет Ozon.');
+    $id=$item['id']??$item['product_id']??null;
+    if (!revision_positive_id($id) || (string)($item['product_id']??$id)!==(string)$id ||
+        !empty($item['error']) || ($item['success']??true)!==true) throw new DomainException('Ozon не подтвердил Product ID.');
+    $sku=$item['sku']??null;
+    return ['art'=>is_string($item['offer_id']??null)?$item['offer_id']:'','artOrigin'=>'offer_id',
+        'account'=>$seller,'id'=>(string)$id,'sku'=>revision_positive_id($sku)?(string)$sku:''];
+}
+
+function revision_article_verified(string $art,string $ch,array $proof): bool {
+    if (!preg_match('/^[0-9]{1,12}$/D',$art) || ($proof['art']??null)!==$art ||
+        !revision_positive_id($proof['id']??null)) return false;
+    return match($ch) {
+        'ozon'=>($proof['artOrigin']??'')==='offer_id' && ($proof['account']??'')===REVISION_OZON_SELLER &&
+            revision_positive_id($proof['sku']??null),
+        'avito'=>in_array($proof['artOrigin']??'',['description','autoload'],true) && revision_positive_id($proof['account']??null),
+        default=>false,
+    };
+}
+
+// Validate both directions. A stale map must not mask a conflicting persistent ID or vice versa.
+function revision_article_check(string $art,string $ch,array $proof,array $map,array $links): void {
+    if (!revision_article_verified($art,$ch,$proof)) throw new DomainException('Нет однозначного артикула и постоянного ID из кабинета площадки.');
+    $id=(string)$proof['id'];
+    $field=$ch==='ozon'?'ozon_pid':'avito';
+    if ((string)($map[$art]['offer_ids'][$ch]??$art)!==$art ||
+        (string)($links[$art][$ch.'_account']??$proof['account'])!==$proof['account']) {
+        throw new DomainException('Изменился артикул продавца или кабинет.');
+    }
+    foreach ($links as $owner=>$row) {
+        $same=(string)$owner===$art;
+        foreach ($ch==='ozon'?['ozon_pid'=>$id,'ozon_sku'=>$proof['sku']]:['avito'=>$id] as $k=>$value) {
+            $saved=(string)($row[$k]??'');
+            if ($saved!=='' && ($saved===$value)!==$same) throw new DomainException('Конфликт постоянной привязки '.$k.' у артикула '.$owner.'.');
+        }
+    }
+    foreach ($map as $owner=>$row) {
+        foreach ([$row['sale_ids'][$ch]??'', $row['revision_routes'][$ch]['id']??'', $row[$field]??''] as $known) {
+            if ((string)$known!=='' && ((string)$known===$id)!==((string)$owner===$art)) {
+                throw new DomainException('Конфликт ID в карте обмена у артикула '.$owner.'.');
+            }
+        }
+    }
+}
+
+function revision_article_save(array &$links,array $map,string $art,string $ch,array $proof): string {
+    revision_article_check($art,$ch,$proof,$map,$links);
+    $links[$art][$ch==='ozon'?'ozon_pid':'avito']=$proof['id'];
+    $links[$art][$ch.'_account']=$proof['account'];
+    if ($ch==='ozon') $links[$art]['ozon_sku']=$proof['sku'];
+    return $proof['id'];
+}
+
+// Check explicit contradictions on a fresh binding. Missing wording, PN or photos do not veto a key.
+function revision_article_candidate(string $art,string $ch,array $part,array $proof,string $title): void {
+    if (!revision_article_verified($art,$ch,$proof)) throw new DomainException('Нужны однозначный артикул и постоянные ID из ответа площадки.');
+    $local=(string)($part[$ch==='ozon'?'ozonPid':'avitoId']??'');
+    $basis=['art'=>(string)($part['art']??$art),'title'=>(string)($part['tname']??''),'pn'=>(string)($part['pnText']??'')];
+    $e=revision_binding_evidence($art,$ch,$basis,[$proof+['title'=>$title]],$local);
+    if ($e['status']==='contradiction') throw new DomainException($e['reason']);
+}
+
+function revision_ozon_complete(array $body): bool {
+    return is_array($body['items']??null) && array_is_list($body['items']) &&
+        empty($body['error']) && empty($body['errors']) && ($body['success']??true)===true &&
+        empty($body['last_id']) && empty($body['has_more']) && empty($body['has_next']) &&
+        (!isset($body['total']) || (string)$body['total']===(string)count($body['items']));
+}

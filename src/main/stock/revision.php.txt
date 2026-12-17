@@ -1,0 +1,498 @@
+<?php
+declare(strict_types=1);
+
+final class StockRevisionConflict extends DomainException {
+    public function __construct(public array $state) {
+        parent::__construct('Ревизию уже продолжили на другом устройстве');
+    }
+}
+
+function stock_revision_path(): string { return data_root() . '/stock-data/address-revision.json'; }
+
+function stock_revision_empty(): array { return ['updatedAt' => '', 'open' => null, 'history' => []]; }
+
+function stock_revision_read(): array {
+    $raw = @file_get_contents(stock_revision_path());
+    $data = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($data)) return stock_revision_empty();
+    $data['updatedAt'] = is_string($data['updatedAt'] ?? null) ? $data['updatedAt'] : '';
+    $data['open'] = is_array($data['open'] ?? null) ? $data['open'] : null;
+    $data['history'] = is_array($data['history'] ?? null) ? $data['history'] : [];
+    foreach ($data['open']['boxes'] ?? [] as $boxId => $box) {
+        $unknown = [];
+        foreach ($box['unknown'] ?? [] as $entry) {
+            $code = trim((string)$entry['code']);
+            $unknown[$code] ??= ['code' => $code, 'at' => $entry['at']];
+        }
+        $data['open']['boxes'][$boxId]['unknown'] = array_values($unknown);
+    }
+    return $data;
+}
+
+function stock_revision_write(array $data): void {
+    $file = stock_revision_path();
+    $dir = dirname($file);
+    if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) throw new RuntimeException('revision file');
+    $json = json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+    $tmp = $file . '.tmp';
+    if (file_put_contents($tmp, $json, LOCK_EX) !== strlen($json) || !rename($tmp, $file)) {
+        throw new RuntimeException('revision file');
+    }
+}
+
+function stock_revision_role(string $role): string {
+    if (!in_array($role, ['owner', 'admin', 'staff'], true)) throw new InvalidArgumentException('Неизвестная роль.');
+    return $role;
+}
+
+function stock_revision_owner(string $role): bool { return $role === 'owner' || $role === 'admin'; }
+
+function stock_revision_parts(PDO $db): array {
+    $parts = [];
+    foreach ($db->query("SELECT id, data FROM docs WHERE collection='parts'") as $row) {
+        $data = json_decode($row['data'], true);
+        if (is_array($data)) $parts[$row['id']] = $data;
+    }
+    return $parts;
+}
+
+function stock_revision_pns(PDO $db): array {
+    $rows = [];
+    foreach ($db->query("SELECT id, data FROM docs WHERE collection='pns'") as $row) {
+        $data = json_decode($row['data'], true);
+        if (is_array($data)) $rows[$row['id']] = $data;
+    }
+    return $rows;
+}
+
+function stock_revision_qty(array $part): int {
+    return warehouse_catalog_units($part);
+}
+
+function stock_revision_countable(array $part): bool {
+    return stock_revision_qty($part) > 0
+        && in_array($part['status'] ?? '', ['stock', 'listed', 'reserved'], true)
+        && empty($part['orderShipped']);
+}
+
+function stock_revision_box_of(array $map, string $placeId): string {
+    $current = $placeId;
+    for ($guard = 0; $current !== '' && $guard < 6; $guard++) {
+        $row = $map[$current] ?? null;
+        if (!is_array($row)) return '';
+        if (($row['kind'] ?? '') === 'box') return $current;
+        $current = (string)($row['parentId'] ?? '');
+    }
+    return '';
+}
+
+function stock_revision_scope_boxes(array $map, string $scope, string $placeId): array {
+    $boxes = [];
+    foreach ($map as $id => $row) {
+        if (($row['kind'] ?? '') !== 'box') continue;
+        if ($scope === 'warehouse' || $placeId === '') { $boxes[] = (string)$id; continue; }
+        if ($scope === 'box' && (string)$id === $placeId) { $boxes[] = (string)$id; continue; }
+        $parent = (string)($row['parentId'] ?? '');
+        if ($scope === 'shelf' && $parent === $placeId) { $boxes[] = (string)$id; continue; }
+        if ($scope === 'rack') {
+            $shelf = $map[$parent] ?? null;
+            if (is_array($shelf) && (string)($shelf['parentId'] ?? '') === $placeId) $boxes[] = (string)$id;
+        }
+    }
+    sort($boxes);
+    return $boxes;
+}
+
+function stock_revision_snapshot(array $parts, array $map, string $boxId): array {
+    $snapshot = [];
+    foreach ($parts as $id => $part) {
+        if (!stock_revision_countable($part)) continue;
+        if (stock_revision_box_of($map, (string)($part['placeId'] ?? '')) !== $boxId) continue;
+        $snapshot[$id] = [
+            'qty' => stock_revision_qty($part),
+            'placeId' => (string)($part['placeId'] ?? ''),
+            'status' => (string)($part['status'] ?? ''),
+            'art' => (string)($part['art'] ?? ''),
+            'pnId' => (string)($part['pnId'] ?? ''),
+            'stockReturnId' => (string)($part['stockReturnId'] ?? ''),
+            'orderShipped' => !empty($part['orderShipped']),
+        ];
+    }
+    return $snapshot;
+}
+
+function stock_revision_ensure_box(array &$session, array $parts, array $map, string $boxId): void {
+    if (isset($session['boxes'][$boxId])) return;
+    if (!isset($map[$boxId]) || ($map[$boxId]['kind'] ?? '') !== 'box') {
+        throw new InvalidArgumentException('Нужна коробка адресного хранения.');
+    }
+    $session['boxes'][$boxId] = [
+        'startedAt' => gmdate('c'),
+        'status' => 'open',
+        'checkedBy' => '',
+        'checkedAt' => '',
+        'found' => [],
+        'wrong' => [],
+        'unknown' => [],
+        'printed' => [],
+        'ack' => null,
+        'snapshot' => stock_revision_snapshot($parts, $map, $boxId),
+    ];
+}
+
+function stock_revision_line_root(string $id, array $parts, array $snapshot): string {
+    $seen = [];
+    $current = $id;
+    while ($current !== '' && !isset($seen[$current])) {
+        if (isset($snapshot[$current])) return $current;
+        $seen[$current] = true;
+        $part = $parts[$current] ?? null;
+        if (!is_array($part)) break;
+        $label = (string)($part['labelOf'] ?? '');
+        $split = (string)($part['splitFrom'] ?? '');
+        $next = ($label !== '' && $label !== $current) ? $label : $split;
+        if ($next === '' || $next === $current) break;
+        $current = $next;
+    }
+    return '';
+}
+
+function stock_revision_units(array $snapshot, array $parts): array {
+    $groups = [];
+    foreach ($snapshot as $id => $_info) $groups[(string)$id] = [];
+    foreach ($parts as $id => $part) {
+        if (!is_array($part)) continue;
+        $root = stock_revision_line_root((string)$id, $parts, $snapshot);
+        if ($root === '') continue;
+        $groups[$root][(string)$id] = $part;
+    }
+    $units = [];
+    foreach ($snapshot as $id => $info) {
+        $id = (string)$id;
+        $expectedQty = max(0, (int)($info['qty'] ?? 0));
+        $accounted = 0;
+        $rows = [];
+        foreach ($groups[$id] ?? [] as $unitId => $part) {
+            $qty = stock_revision_qty($part);
+            if ($qty < 1) continue;
+            $art = (string)($part['art'] ?? ($info['art'] ?? ''));
+            for ($slot = 0; $slot < $qty; $slot++) {
+                $rows[] = ['id' => (string)$unitId, 'art' => $art, 'single' => $qty === 1];
+            }
+            $accounted += $qty;
+        }
+        for ($slot = $accounted; $slot < $expectedQty; $slot++) {
+            $rows[] = ['id' => $id, 'art' => (string)($info['art'] ?? ''), 'single' => true, 'missing' => true];
+        }
+        foreach ($rows as $row) $units[] = $row;
+    }
+    return $units;
+}
+
+function stock_revision_reason(array $info, ?array $live, array $map, string $boxId): ?string {
+    if ($live === null || stock_revision_qty($live) < 1) return 'остаток 0';
+    if (empty($info['orderShipped']) && !empty($live['orderShipped'])) return 'отгружена';
+    $place = (string)($live['placeId'] ?? '');
+    if (stock_revision_box_of($map, $place) !== $boxId) return $place === '' ? 'изъята' : 'перемещена';
+    return null;
+}
+
+function stock_revision_mark(array $info, ?array $live): string {
+    if (!is_array($live)) return '';
+    $was = (string)($info['status'] ?? '');
+    $now = (string)($live['status'] ?? '');
+    if ($now === 'reserved' && $was !== 'reserved') return 'резерв';
+    if ($was === 'reserved' && in_array($now, ['stock', 'listed'], true)) return 'бронь снята';
+    if ($now === 'returning' || (!empty($live['stockReturnId']) && ($info['stockReturnId'] ?? '') === '')) return 'возврат';
+    return '';
+}
+
+function stock_revision_sheet(array $session, array $parts, array $map): array {
+    $boxes = [];
+    foreach ($session['boxes'] as $boxId => $box) {
+        $units = stock_revision_units($box['snapshot'] ?? [], $parts);
+        $found = array_fill_keys($box['found'] ?? [], true);
+        $origin = [];
+        $snapshot = $box['snapshot'] ?? [];
+        foreach ($snapshot as $id => $info) $origin[(string)$id] = true;
+        foreach ($parts as $id => $part) {
+            if (stock_revision_line_root((string)$id, $parts, $snapshot) !== '') $origin[(string)$id] = true;
+        }
+        $expected = 0; $foundCount = 0; $shortage = []; $departed = [];
+        foreach ($units as $unit) {
+            $expected++;
+            $live = $parts[$unit['id']] ?? null;
+            $info = $box['snapshot'][$unit['id']] ?? ['status' => 'listed', 'stockReturnId' => '', 'orderShipped' => false];
+            if (empty($unit['missing']) && !empty($found[$unit['id']]) && $unit['single']) { $foundCount++; continue; }
+            $reason = !empty($unit['missing']) || $unit['single'] ? stock_revision_reason($info, $live, $map, (string)$boxId) : null;
+            if ($reason !== null) $departed[] = ['id' => $unit['id'], 'reason' => $reason];
+            else {
+                $row = ['id' => $unit['id'], 'art' => $unit['art'], 'single' => $unit['single']];
+                $mark = stock_revision_mark($info, $live);
+                if ($mark !== '') $row['mark'] = $mark;
+                $shortage[] = $row;
+            }
+        }
+        $arrived = [];
+        foreach ($parts as $id => $part) {
+            if (!stock_revision_countable($part)) continue;
+            if (stock_revision_box_of($map, (string)($part['placeId'] ?? '')) !== (string)$boxId) continue;
+            if (isset($origin[(string)$id])) continue;
+            $arrived[] = ['id' => (string)$id, 'found' => !empty($found[$id])];
+        }
+        $unlabeled = [];
+        foreach ($parts as $id => $part) {
+            if (stock_revision_qty($part) <= 1 || !stock_revision_countable($part)) continue;
+            if (stock_revision_box_of($map, (string)($part['placeId'] ?? '')) !== (string)$boxId) continue;
+            $unlabeled[] = ['id' => (string)$id, 'qty' => (int)$part['qty'], 'art' => (string)($part['art'] ?? '')];
+        }
+        $boxes[(string)$boxId] = [
+            'startedAt' => $box['startedAt'], 'status' => $box['status'], 'checkedBy' => $box['checkedBy'], 'checkedAt' => $box['checkedAt'],
+            'ack' => $box['ack'], 'expected' => $expected, 'found' => $foundCount,
+            'shortage' => $shortage, 'departed' => $departed, 'arrived' => $arrived, 'unlabeled' => $unlabeled,
+            'wrong' => $box['wrong'], 'unknown' => $box['unknown'], 'printed' => $box['printed'],
+        ];
+    }
+    $rackBoxes = [];
+    foreach ($map as $id => $row) {
+        if (($row['kind'] ?? '') !== 'box') continue;
+        $shelf = $map[(string)($row['parentId'] ?? '')] ?? null;
+        $rack = is_array($shelf) ? (string)($shelf['parentId'] ?? '') : '';
+        $rackBoxes[$rack][] = (string)$id;
+    }
+    $progress = [];
+    foreach ($rackBoxes as $rack => $ids) {
+        $checked = 0; $started = 0;
+        foreach ($ids as $id) {
+            if (!isset($boxes[$id])) continue;
+            $started++;
+            if ($boxes[$id]['status'] === 'checked') $checked++;
+        }
+        $progress[] = ['rack' => $rack, 'boxes' => count($ids), 'started' => $started, 'checked' => $checked];
+    }
+    $unaddressed = 0;
+    foreach ($parts as $part) {
+        if (stock_revision_countable($part) && (string)($part['placeId'] ?? '') === '') $unaddressed++;
+    }
+    return ['boxes' => $boxes, 'progress' => $progress, 'unaddressed' => $unaddressed];
+}
+
+function stock_revision_public(array $data, array $parts, array $map, string $notice = ''): array {
+    $open = null;
+    if (is_array($data['open'])) {
+        $sheet = stock_revision_sheet($data['open'], $parts, $map);
+        $open = [
+            'id' => $data['open']['id'], 'scope' => $data['open']['scope'], 'placeId' => $data['open']['placeId'],
+            'startedAt' => $data['open']['startedAt'], 'by' => $data['open']['by'],
+            'boxes' => $sheet['boxes'], 'progress' => $sheet['progress'], 'unaddressed' => $sheet['unaddressed'],
+        ];
+    }
+    return ['updatedAt' => $data['updatedAt'], 'open' => $open, 'history' => $data['history'], 'notice' => $notice];
+}
+
+function stock_revision_log(PDO $db, string $sessionId, string $label, string $actor): void {
+    stock_save_document($db, 'log', 'revision-' . bin2hex(random_bytes(8)), [
+        'at' => gmdate('Y-m-d\TH:i:s\Z'), 'by' => $actor, 'col' => 'revision', 'doc' => $sessionId,
+        'act' => 'inventory', 'label' => $label, 'ch' => [],
+    ]);
+}
+
+function stock_revision_summary(array $session, array $parts, array $map): array {
+    $sheet = stock_revision_sheet($session, $parts, $map);
+    $boxes = [];
+    foreach ($sheet['boxes'] as $id => $box) {
+        $boxes[] = [
+            'id' => $id, 'status' => $box['status'], 'expected' => $box['expected'], 'found' => $box['found'],
+            'shortage' => count($box['shortage']), 'departed' => count($box['departed']),
+            'wrong' => count($box['wrong']), 'unknown' => count($box['unknown']), 'arrived' => count($box['arrived']),
+            'ack' => $box['ack'],
+            'startedAt' => $session['boxes'][$id]['startedAt'] ?? null,
+            'foundIds' => $session['boxes'][$id]['found'] ?? [],
+        ];
+    }
+    return [
+        'id' => $session['id'], 'scope' => $session['scope'], 'placeId' => $session['placeId'],
+        'startedAt' => $session['startedAt'], 'closedAt' => gmdate('c'), 'by' => $session['by'], 'boxes' => $boxes,
+    ];
+}
+
+function stock_revision_find(array $parts, array $pns, array $map, string $boxId, string $code): array {
+    $text = trim($code);
+    if (preg_match('/^TR1U([A-Za-z0-9_-]{1,128})$/D', $text, $match)) {
+        $part = $parts[$match[1]] ?? null;
+        return ['kind' => 'unit', 'id' => $match[1], 'part' => $part];
+    }
+    if (preg_match('/^TR1P([A-Za-z0-9_-]{1,128})$/D', $text, $match)) {
+        return ['kind' => 'place', 'id' => $match[1]];
+    }
+    $art = ltrim($text, '0');
+    $ids = [];
+    foreach ($parts as $id => $part) {
+        if ((string)($part['art'] ?? '') === $text || ($art !== '' && (string)($part['art'] ?? '') === $art)) $ids[] = (string)$id;
+    }
+    $needle = mb_strtolower($text);
+    foreach ($pns as $pnId => $pn) {
+        $names = array_merge([(string)($pn['pn'] ?? '')], array_map('strval', $pn['alts'] ?? []));
+        $hit = false;
+        foreach ($names as $name) if ($name !== '' && mb_strtolower($name) === $needle) $hit = true;
+        if (!$hit) continue;
+        foreach ($parts as $id => $part) if ((string)($part['pnId'] ?? '') === (string)$pnId) $ids[] = (string)$id;
+    }
+    $ids = array_values(array_unique($ids));
+    return ['kind' => 'query', 'ids' => $ids, 'box' => $boxId, 'map' => $map];
+}
+
+function stock_revision_apply(PDO $db, array $request, string $actor): array {
+    $role = stock_revision_role((string)($request['role'] ?? 'staff'));
+    $action = (string)($request['action'] ?? '');
+    $lockPath = stock_revision_path() . '.lock';
+    $lock = fopen($lockPath, 'c');
+    if ($lock === false) throw new RuntimeException('revision file');
+    flock($lock, LOCK_EX);
+    try {
+        $data = stock_revision_read();
+        $seen = is_string($request['updatedAt'] ?? null) ? $request['updatedAt'] : '';
+        if (in_array($action, ['scan', 'printed', 'check', 'acknowledge', 'close'], true) && $data['updatedAt'] !== '' && $seen !== $data['updatedAt']) {
+            $parts = stock_revision_parts($db);
+            throw new StockRevisionConflict(stock_revision_public($data, $parts, stock_place_map($db)));
+        }
+        $parts = stock_revision_parts($db);
+        $map = stock_place_map($db);
+        $notice = '';
+        if ($action === 'open') {
+            $scope = (string)($request['scope'] ?? '');
+            if (!in_array($scope, ['box', 'shelf', 'rack', 'warehouse'], true)) throw new InvalidArgumentException('Выберите коробку, полку, стеллаж или весь склад.');
+            $placeId = (string)($request['placeId'] ?? '');
+            if ($scope !== 'warehouse' && !stock_photo_id($placeId)) throw new InvalidArgumentException('Нужно выбранное место.');
+            if (!is_array($data['open'])) {
+                $data['open'] = [
+                    'id' => bin2hex(random_bytes(16)), 'scope' => $scope, 'placeId' => $placeId,
+                    'startedAt' => gmdate('c'), 'by' => $actor, 'boxes' => [],
+                ];
+                stock_revision_log($db, $data['open']['id'], 'Начата ревизия', $actor);
+            }
+            foreach (stock_revision_scope_boxes($map, $scope, $placeId) as $boxId) {
+                if ($scope === 'box') stock_revision_ensure_box($data['open'], $parts, $map, $boxId);
+            }
+            if ($scope === 'box') stock_revision_ensure_box($data['open'], $parts, $map, $placeId);
+            $notice = 'Черновик ревизии сохранён. Количество на складе не изменилось.';
+        } elseif ($action === 'scan') {
+            if (!is_array($data['open'])) throw new DomainException('Сначала откройте ревизию.');
+            $boxId = (string)($request['boxId'] ?? '');
+            stock_revision_ensure_box($data['open'], $parts, $map, $boxId);
+            $found = $data['open']['boxes'][$boxId]['found'];
+            $code = trim((string)($request['code'] ?? ''));
+            if (str_starts_with($code,'TR1U')) $code = 'TR1U'.stock_unit_canonical($db,substr($code,4));
+            $parsed = stock_revision_find($parts, stock_revision_pns($db), $map, $boxId, $code);
+            if ($parsed['kind'] === 'place') {
+                $target = stock_revision_box_of($map, $parsed['id']);
+                if ($target === '') $target = (($map[$parsed['id']]['kind'] ?? '') === 'box') ? $parsed['id'] : '';
+                if ($target === '') throw new InvalidArgumentException('Этот код места не относится к коробке.');
+                stock_revision_ensure_box($data['open'], $parts, $map, $target);
+                $notice = $target === $boxId ? 'Коробка уже открыта.' : 'Открыта другая коробка. Детали не переносились.';
+            } elseif ($parsed['kind'] === 'unit') {
+                $part = $parsed['part'];
+                if (!is_array($part)) {
+                    $code = 'TR1U'.$parsed['id'];
+                    $unknown = &$data['open']['boxes'][$boxId]['unknown'];
+                    if (in_array($code, array_column($unknown, 'code'), true)) {
+                        $notice = 'Повторное сканирование неизвестного QR. Код уже записан в ведомости.';
+                    } else {
+                        $unknown[] = ['code' => $code, 'at' => gmdate('c')];
+                        $notice = 'Код не найден в базе. Строка склада не создана.';
+                    }
+                    unset($unknown);
+                } elseif (stock_revision_qty($part) > 1) {
+                    $notice = 'Сначала напечатайте отдельные этикетки. Печать не подтверждает, что деталь лежит в коробке.';
+                } elseif (stock_revision_qty($part) < 1) {
+                    $notice = 'В строке нет штуки. Нулевой остаток не считается единицей.';
+                } elseif (in_array($parsed['id'], $found, true)) {
+                    $notice = 'Эта единица уже отмечена. Количество не увеличилось.';
+                } else {
+                    $home = stock_revision_box_of($map, (string)($part['placeId'] ?? ''));
+                    if ($home !== $boxId) {
+                        $known = array_column($data['open']['boxes'][$boxId]['wrong'], 'id');
+                        if (!in_array($parsed['id'], $known, true)) {
+                            $data['open']['boxes'][$boxId]['wrong'][] = ['id' => $parsed['id'], 'placeId' => (string)($part['placeId'] ?? ''), 'at' => gmdate('c')];
+                        }
+                        $notice = 'Деталь числится в другом месте. Она только зафиксирована и не перенесена.';
+                    } else {
+                        $data['open']['boxes'][$boxId]['found'][] = $parsed['id'];
+                        $notice = 'Единица отмечена один раз.';
+                    }
+                }
+            } else {
+                $matches = [];
+                foreach ($parsed['ids'] as $id) {
+                    $part = $parts[$id] ?? null;
+                    if (is_array($part) && stock_revision_qty($part) === 1) $matches[] = $id;
+                }
+                if (count($matches) !== 1) {
+                    $notice = $matches ? 'Найдено несколько строк. Уточните QR единицы.' : 'По артикулу или парт-номеру одна штука не найдена. Печать этикетки наличие не подтверждает.';
+                } else {
+                    $parsed = ['kind' => 'unit', 'id' => $matches[0], 'part' => $parts[$matches[0]] ?? null];
+                    $part = $parsed['part'];
+                    if (in_array($parsed['id'], $found, true)) $notice = 'Эта единица уже отмечена. Количество не увеличилось.';
+                    else {
+                        $home = stock_revision_box_of($map, (string)($part['placeId'] ?? ''));
+                        if ($home !== $boxId) {
+                            $known = array_column($data['open']['boxes'][$boxId]['wrong'], 'id');
+                            if (!in_array($parsed['id'], $known, true)) $data['open']['boxes'][$boxId]['wrong'][] = ['id' => $parsed['id'], 'placeId' => (string)($part['placeId'] ?? ''), 'at' => gmdate('c')];
+                            $notice = 'Деталь числится в другом месте. Она только зафиксирована и не перенесена.';
+                        } else {
+                            $data['open']['boxes'][$boxId]['found'][] = $parsed['id'];
+                            $notice = 'Единица отмечена один раз.';
+                        }
+                    }
+                }
+            }
+        } elseif ($action === 'printed') {
+            if (!is_array($data['open'])) throw new DomainException('Сначала откройте ревизию.');
+            $boxId = (string)($request['boxId'] ?? '');
+            stock_revision_ensure_box($data['open'], $parts, $map, $boxId);
+            foreach ($request['ids'] ?? [] as $id) {
+                if (!stock_photo_id($id)) continue;
+                if (!in_array($id, $data['open']['boxes'][$boxId]['printed'], true)) $data['open']['boxes'][$boxId]['printed'][] = $id;
+            }
+            $notice = 'Печать этикетки записана. Наличие подтвердит только последующий скан.';
+        } elseif ($action === 'check') {
+            if (!is_array($data['open'])) throw new DomainException('Сначала откройте ревизию.');
+            $boxId = (string)($request['boxId'] ?? '');
+            stock_revision_ensure_box($data['open'], $parts, $map, $boxId);
+            $sheet = stock_revision_sheet($data['open'], $parts, $map);
+            if ($sheet['boxes'][$boxId]['unlabeled']) throw new DomainException('Сначала напечатайте отдельную этикетку на каждую штуку. Сама печать коробку сверенной не делает.');
+            $data['open']['boxes'][$boxId]['status'] = 'checked';
+            $data['open']['boxes'][$boxId]['checkedBy'] = $actor;
+            $data['open']['boxes'][$boxId]['checkedAt'] = gmdate('c');
+            stock_revision_log($db, $data['open']['id'], 'Коробка отмечена проверенной', $actor);
+            $notice = 'Коробка проверена. Недостача остаётся в ведомости и со склада не списана.';
+        } elseif ($action === 'acknowledge') {
+            if (!stock_revision_owner($role)) throw new DomainException('Недостачу подтверждает только владелец. Склад при этом не меняется.');
+            if (!is_array($data['open'])) throw new DomainException('Сначала откройте ревизию.');
+            $boxId = (string)($request['boxId'] ?? '');
+            if (!isset($data['open']['boxes'][$boxId])) throw new InvalidArgumentException('Эта коробка ещё не открыта.');
+            $data['open']['boxes'][$boxId]['ack'] = ['by' => $actor, 'at' => gmdate('c'), 'note' => mb_substr(trim((string)($request['note'] ?? '')), 0, 200)];
+            stock_revision_log($db, $data['open']['id'], 'Владелец зафиксировал расхождение без списания', $actor);
+            $notice = 'Расхождение зафиксировано. Количество, резерв и остатки площадок не изменились.';
+        } elseif ($action === 'close') {
+            if (!stock_revision_owner($role)) throw new DomainException('Итоговую ведомость закрывает владелец.');
+            if (!is_array($data['open'])) throw new DomainException('Нет открытой ревизии.');
+            $summary = stock_revision_summary($data['open'], $parts, $map);
+            array_unshift($data['history'], $summary);
+            $data['history'] = array_slice($data['history'], 0, 40);
+            stock_revision_log($db, $data['open']['id'], 'Ревизия закрыта без изменения остатков', $actor);
+            $data['open'] = null;
+            $notice = 'Ведомость сохранена в истории. Складские количества не менялись.';
+        } else {
+            throw new InvalidArgumentException('Неизвестное действие ревизии.');
+        }
+        $data['updatedAt'] = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.u\Z');
+        stock_revision_write($data);
+        $parts = stock_revision_parts($db);
+        $public = stock_revision_public($data, $parts, stock_place_map($db), $notice);
+        return $public;
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}

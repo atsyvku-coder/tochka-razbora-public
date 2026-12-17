@@ -1,0 +1,245 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use DomainException;
+use PDO;
+
+// One order can have several parcels. Only one of them can ever own a given
+// order/QR pair, even after the physical unit is sold a second time.
+function upgradeReturns(PDO $db): void
+{
+    $db->exec(<<<'SQL'
+    CREATE TABLE return_parcels(
+        id INTEGER PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders,
+        created_at INTEGER NOT NULL, reason TEXT, tracking TEXT, carrier TEXT,
+        pickup TEXT, address TEXT, deadline INTEGER, url TEXT, amount_kopecks INTEGER,
+        external_data TEXT, delivery_status TEXT CHECK(delivery_status IN ('expected','transit','ready')),
+        status TEXT NOT NULL DEFAULT 'awaiting' CHECK(status IN ('awaiting','inspection','completed')),
+        UNIQUE(id,order_id)
+    );
+    CREATE TABLE return_units(
+        return_id INTEGER NOT NULL, order_id TEXT NOT NULL, unit_id TEXT NOT NULL REFERENCES units,
+        from_box TEXT NOT NULL REFERENCES boxes, to_box TEXT REFERENCES boxes,
+        outcome TEXT CHECK(outcome IN ('good','defect','writeoff')), note TEXT,
+        PRIMARY KEY(order_id,unit_id),
+        FOREIGN KEY(return_id,order_id) REFERENCES return_parcels(id,order_id)
+    );
+    CREATE INDEX parcel_units ON return_units(return_id);
+    CREATE TABLE return_events(
+        id INTEGER PRIMARY KEY, return_id INTEGER NOT NULL REFERENCES return_parcels,
+        created_at INTEGER NOT NULL, kind TEXT NOT NULL, unit_id TEXT REFERENCES units, note TEXT
+    );
+    SQL);
+
+    // In v1 a return covered the whole order. Keep the original movements, even
+    // for a unit already received, relocated or reserved under a newer order.
+    $legacy = $db->query("SELECT o.id, o.state, min(m.created_at) AS started
+        FROM orders o JOIN movements m ON m.order_id=o.id AND m.kind='request_return'
+        WHERE o.state IN ('returning','returned') GROUP BY o.id ORDER BY min(m.id)")->fetchAll();
+    foreach ($legacy as $order) {
+        sql($db, 'INSERT INTO return_parcels(order_id,created_at,status) VALUES(?,?,?)',
+            [$order['id'], $order['started'], $order['state']==='returned' ? 'completed' : 'awaiting']);
+        $id = (int)$db->lastInsertId();
+        returnEvent($db, $id, 'request_return', at:$order['started']);
+        $lines = sql($db, "SELECT m.unit_id, u.box_id, r.created_at, r.note,
+              (SELECT note FROM movements WHERE unit_id=m.unit_id AND kind='move' AND id>m.id
+               ORDER BY id LIMIT 1) AS moved
+            FROM movements m JOIN units u ON u.id=m.unit_id
+            LEFT JOIN movements r ON r.order_id=m.order_id AND r.unit_id=m.unit_id AND r.kind='receive'
+            WHERE m.order_id=? AND m.kind='request_return' ORDER BY r.id", [$order['id']]);
+        foreach ($lines as $row) {
+            // V1 kept the same address until the first subsequent move ("from → to").
+            $box = $row['moved'] === null ? $row['box_id'] : explode(' → ', $row['moved'])[0];
+            $outcome = null;
+            if ($row['created_at'] !== null) {
+                $outcome = $row['note']==='Исправен' ? 'good' : 'defect';
+                returnEvent($db, $id, 'receive', $row['unit_id'], $row['note'], $row['created_at']);
+            }
+            sql($db, 'INSERT INTO return_units(return_id,order_id,unit_id,from_box,to_box,outcome,note)
+                      VALUES(?,?,?,?,?,?,?)',
+                [$id, $order['id'], $row['unit_id'], $box, $outcome ? $box : null, $outcome, $row['note']]);
+        }
+    }
+}
+
+function returnEvent(PDO $db, int $id, string $kind, ?string $unit=null, ?string $note=null, ?int $at=null): void
+{
+    sql($db, 'INSERT INTO return_events(return_id,created_at,kind,unit_id,note) VALUES(?,?,?,?,?)',
+        [$id, $at ?? time(), $kind, $unit, $note]);
+}
+
+function returnSnapshot(PDO $db, ?array $ids=null): array
+{
+    if ($ids === []) return [];
+    $args = $ids === null ? [] : [json_encode(array_values($ids), JSON_THROW_ON_ERROR)];
+    $where = $ids === null ? '' : ' WHERE return_id IN (SELECT value FROM json_each(?))';
+    $query = $ids === null ? 'SELECT * FROM return_parcels ORDER BY id DESC'
+        : 'SELECT p.* FROM json_each(?) k JOIN return_parcels p ON p.id=k.value ORDER BY k.key';
+    $parcels = [];
+    foreach (sql($db, $query, $args) as $row) {
+        unset($row['external_data']);
+        $parcels[$row['id']] = $row + ['number'=>sprintf('В-%04d',$row['id']), 'units'=>[], 'history'=>[]];
+    }
+    foreach (sql($db, "SELECT return_id,unit_id,from_box,to_box,outcome,note FROM return_units$where ORDER BY rowid", $args) as $line) {
+        $parcels[$line['return_id']]['units'][] = $line;
+    }
+    foreach (sql($db, "SELECT return_id,created_at,kind,unit_id,note FROM return_events$where ORDER BY id", $args) as $event) {
+        $parcels[$event['return_id']]['history'][] = $event;
+    }
+    return array_values($parcels);
+}
+
+function requestReturn(PDO $db, array $order, array $command): int
+{
+    $orderId = $order['id'];
+    $selection = array_key_exists('unit_ids',$command) ? $command['unit_ids'] : $order['units'];
+    if (!is_array($selection) || !array_is_list($selection) || !$selection) {
+        throw new DomainException('Выберите возвращаемые экземпляры.');
+    }
+    $units = [];
+    foreach ($selection as $code) {
+        $unit = scanId(['unit_id'=>$code], 'unit_id');
+        if (!in_array($unit, $order['units'], true) || isset($units[$unit])) {
+            throw new DomainException('Проверьте состав возврата и QR заказа.');
+        }
+        $units[$unit] = true;
+    }
+    // A replay with a fresh command key must not affect a newer reservation.
+    $prior = sql($db, 'SELECT unit_id,return_id FROM return_units WHERE order_id=?', [$orderId])
+        ->fetchAll(PDO::FETCH_KEY_PAIR);
+    $overlap = array_intersect_key($prior, $units);
+    if ($overlap) {
+        $id = reset($overlap);
+        if (count($overlap) === count($units) && count(array_unique($overlap)) === 1 &&
+            count(array_keys($prior, $id, true)) === count($units)) return $id;
+        throw new DomainException('Часть этих экземпляров уже указана в другом возврате.');
+    }
+    if (!in_array($order['state'], ['shipped','sold','uncertain','returning','partial_return'], true)) {
+        throw new DomainException('Возврат возможен только после отправки.');
+    }
+    $delivery = $command['delivery'] ?? [];
+    $reason = field($command, 'reason', 300, false);
+    sql($db, "INSERT INTO return_parcels(order_id,created_at,reason,tracking,carrier,pickup,address,
+            deadline,url,amount_kopecks,external_data,delivery_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,'expected')",
+        [$orderId, time(), $reason !== '' ? $reason : null, $delivery['tracking'] ?? null, $delivery['carrier'] ?? null,
+         $delivery['pickup'] ?? null, $delivery['address'] ?? null, $delivery['deadline'] ?? null, $delivery['url'] ?? null,
+         $delivery['amount_kopecks'] ?? null,
+         isset($delivery['external_data']) ? json_encode($delivery['external_data'], JSON_THROW_ON_ERROR) : null]);
+    $id = (int)$db->lastInsertId();
+    returnEvent($db, $id, 'request_return', note:$reason);
+    if ($order['state']==='uncertain') {
+        // Explicit confirmation that the parcel was handed to the carrier.
+        changeOrderUnits($db, $order, 'ship', 'reserved', 'shipped');
+    }
+    foreach (array_keys($units) as $unit) {
+        $unit = (string)$unit;
+        $change = sql($db, "UPDATE units SET status='returning', version=version+1
+            WHERE id=? AND order_id=? AND status IN ('shipped','sold') RETURNING box_id", [$unit, $orderId]);
+        $box = $change->fetchColumn();
+        $change->closeCursor();
+        if (!$box) throw new DomainException('Связь возвращаемого экземпляра с заказом изменилась.');
+        sql($db, 'INSERT INTO return_units(return_id,order_id,unit_id,from_box) VALUES(?,?,?,?)',
+            [$id, $orderId, $unit, $box]);
+        movement($db, $unit, 'request_return', $reason, $orderId);
+    }
+    sql($db, "UPDATE orders SET state='returning' WHERE id=?", [$orderId]);
+    return $id;
+}
+
+function inspectionBox(PDO $db): string
+{
+    $box = $db->query('SELECT id FROM boxes WHERE is_inspection=1')->fetchColumn();
+    if (!$box) throw new DomainException('Нет коробки для проверки возвратов.');
+    return $box;
+}
+
+function returnParcel(PDO $db, array $order, array $command): int
+{
+    $id = $command['return_id'] ?? null;
+    $parcel = is_int($id) ? one($db, 'SELECT * FROM return_parcels WHERE id=? AND order_id=?',
+        [$id, $order['id']]) : null;
+    if (!$parcel) throw new DomainException('Возврат не найден в этом заказе.');
+
+    if ($command['action']==='receive') {
+        inspectReturn($db, $order, $parcel, $command);
+    } elseif ($command['action']==='return_delivery') {
+        // A late carrier message can only advance the external tracking record.
+        $next = field($command, 'delivery_status');
+        $rank = ['expected'=>1,'transit'=>2,'ready'=>3];
+        if (!isset($rank[$next])) throw new DomainException('Неизвестный статус доставки.');
+        if ($rank[$next] > ($rank[$parcel['delivery_status']] ?? 0)) {
+            sql($db, 'UPDATE return_parcels SET delivery_status=? WHERE id=?', [$next, $id]);
+            returnEvent($db, $id, $next);
+        }
+    } elseif ($command['action']==='return_arrived' && $parcel['status']==='awaiting') {
+        $box = inspectionBox($db);
+        $pending = sql($db, 'SELECT * FROM return_units WHERE return_id=? AND outcome IS NULL', [$id]);
+        foreach ($pending as $line) {
+            $arrival = sql($db, "UPDATE units SET box_id=?, checked_at=NULL, version=version+1
+                WHERE id=? AND order_id=? AND status='returning'", [$box,$line['unit_id'],$order['id']]);
+            if ($arrival->rowCount() !== 1) throw new DomainException('Проверьте состав возврата.');
+            movement($db, $line['unit_id'], 'return_arrived', $line['from_box'].' → '.$box, $order['id']);
+        }
+        sql($db, "UPDATE return_parcels SET status='inspection' WHERE id=?", [$id]);
+        returnEvent($db, $id, 'return_arrived');
+    }
+    return $id;
+}
+
+function inspectionResult(PDO $db, array $command, bool $requireNote=false): array
+{
+    $outcome = field($command, 'outcome');
+    if (!in_array($outcome, ['good','defect','writeoff'], true)) {
+        throw new DomainException('Укажите результат проверки детали.');
+    }
+    $note = $outcome==='good' && !$requireNote ? 'Исправен' : field($command, 'note', 300, false);
+    $writeoff = $outcome==='writeoff';
+    if ($note === '' && $outcome==='good') throw new DomainException('Укажите результат осмотра.');
+    if ($note === '') throw new DomainException($writeoff ? 'Укажите причину списания.' : 'Опишите дефект.');
+    $box = $writeoff ? null : warehouseBox($db, $command);
+    return [$outcome, $note, $box];
+}
+
+function inspectReturn(PDO $db, array $order, array $parcel, array $command, bool $immediate=false): void
+{
+    $id = $parcel['id'];
+    $unit = scanId($command, 'unit_id');
+    $line = one($db, 'SELECT * FROM return_units WHERE return_id=? AND unit_id=?', [$id, $unit]);
+    if (!$line) throw new DomainException('Этот QR не входит в выбранный возврат.');
+    [$outcome, $note, $box] = inspectionResult($db, $command, $immediate);
+    $writeoff = $outcome==='writeoff';
+    if ($line['outcome'] !== null) {
+        if ($line['outcome'] !== $outcome || $line['to_box'] !== $box || $line['note'] !== $note) {
+            throw new DomainException('Эта деталь уже проверена с другим результатом. Откройте историю возврата.');
+        }
+        return;
+    }
+    if ($parcel['status'] !== ($immediate ? 'awaiting' : 'inspection')) {
+        throw new DomainException('Сначала подтвердите получение посылки.');
+    }
+    // A direct handover and inspection take place together, without a temporary storage movement.
+    $inspection = $immediate ? $line['from_box'] : inspectionBox($db);
+    if ($immediate) returnEvent($db, $id, 'return_arrived');
+    // A write-off reason belongs in history, not in the offer-eligible defect field.
+    $defect = $writeoff ? null : ($outcome==='good' ? '' : $note);
+    $change = sql($db, "UPDATE units SET status=?, order_id=NULL, checked_at=NULL, version=version+1,
+        defect=coalesce(?,defect), box_id=coalesce(?,box_id)
+        WHERE id=? AND box_id=? AND order_id=? AND status='returning'",
+        [$writeoff ? 'written_off' : 'free', $defect, $box, $unit, $inspection, $order['id']]);
+    if ($change->rowCount() !== 1) throw new DomainException('Проверьте связь возврата с заказом и место хранения.');
+    sql($db, 'UPDATE return_units SET outcome=?, to_box=?, note=? WHERE return_id=? AND unit_id=?',
+        [$outcome, $box, $note, $id, $unit]);
+    $kind = $writeoff ? 'writeoff' : 'receive';
+    $destination = $immediate ? $box : "$inspection → $box";
+    movement($db, $unit, $kind, $writeoff ? $note : "$destination · $note", $order['id']);
+    returnEvent($db, $id, $kind, $unit, $note);
+    sql($db, "UPDATE return_parcels SET status='completed' WHERE id=? AND NOT EXISTS
+        (SELECT 1 FROM return_units WHERE return_id=? AND outcome IS NULL)", [$id, $id]);
+    $order['received'][] = $unit;
+    $pending = one($db, "SELECT id FROM return_parcels WHERE order_id=? AND status<>'completed'", [$order['id']]);
+    $state = $pending ? 'returning' : (count($order['received']) === $order['qty'] ? 'returned' : 'partial_return');
+    sql($db, 'UPDATE orders SET received=?, state=? WHERE id=?',
+        [json_encode($order['received'],JSON_THROW_ON_ERROR), $state, $order['id']]);
+}

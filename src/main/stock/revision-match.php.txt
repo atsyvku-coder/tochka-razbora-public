@@ -1,0 +1,227 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/revision.php';
+if (!function_exists('stock_article_v2')) require_once DOCROOT.'/app/stock-articles.php';
+
+function revision_match_key(string $text): string {
+    return preg_replace('/[^\p{L}\p{N}]+/u', '', str_replace('ё','е',mb_strtolower($text))) ?? '';
+}
+
+function revision_match_snapshot(string $relative): array {
+    $file = data_root().'/'.$relative;
+    if (!is_file($file)) return [];
+    $data = json_decode((string)file_get_contents($file), true, 64, JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+    if (!is_array($data)) throw new DomainException('Не удалось прочитать справочник для ревизии.');
+    return $data;
+}
+
+function revision_match_link(array &$card, string $channel, mixed $id, string $state): void {
+    $id = is_string($id) || is_int($id) ? trim((string)$id) : '';
+    if (!preg_match('/^[\w.-]{1,80}$/D', $id)) $id = '';
+    if ($id!=='') unset($card['links'][$channel.':']);
+    elseif (in_array($channel,array_column($card['links'] ?? [],'channel'),true)) return;
+    if (isset($card['links'][$channel.':'.$id]) && in_array($state,['Привязка','Привязка v2'],true)) return;
+    $card['links'][$channel.':'.$id] = compact('channel','id','state');
+}
+
+function revision_match_bindings(array &$card, array $data): void {
+    foreach (['ozon'=>['Ozon','ozon_pid','ozonPid'], 'ym'=>['Маркет','ym_sku','ymSku'],
+        'avito'=>['Авито','avito','avitoId']] as $channel=>[$name,$field,$legacy]) {
+        $ids = array_filter([$data[$field] ?? '',$data[$legacy] ?? '',$data['sale_ids'][$channel] ?? '']);
+        if (!$ids && !empty($data[$channel])) $ids = [''];
+        foreach ($ids as $id) revision_match_link($card,$name,$id,'Привязка');
+    }
+}
+
+/** Search local evidence only. A matching offer never becomes a physical warehouse unit by itself. */
+function revision_match_cards(PDO $db): array {
+    $cards = [];
+    $snapshot = revision_match_snapshot('sync-data/state.json');
+    $activeAvito = array_fill_keys($snapshot['avito_active'] ?? [],true);
+    $archiveWatch = $snapshot['avito_archive_watch'] ?? [];
+    unset($snapshot);
+    foreach (['sync-data/map.json','sync-data/listing-bindings.json'] as $snapshot) {
+        foreach (revision_match_snapshot($snapshot) as $art=>$binding) {
+            $cards[$art] ??= ['source'=>'Площадки'];
+            if (!is_array($binding)) continue;
+            revision_match_bindings($cards[$art],$binding);
+            if (!empty($binding['name'])) $cards[$art]['names'][]=(string)$binding['name'];
+            $id = (string)($binding['avito'] ?? '');
+            if ($id!=='' && isset($activeAvito[$id])) revision_match_link($cards[$art],'Авито',$id,'В продаже по снимку');
+            elseif (isset($archiveWatch[$art])) revision_match_link($cards[$art],'Авито',$id,'Проверить архив');
+        }
+    }
+    // Built by the existing sync/api.php catalog action, including archived offers.
+    foreach (revision_match_snapshot('sync-data/ozon_catalog.json') as $id=>$item) {
+        $art=trim((string)($item['o'] ?? ''));
+        if ($art==='') continue;
+        $cards[$art]['source'] ??= 'Площадки';
+        $cards[$art]['names'][] = (string)($item['n'] ?? '');
+        revision_match_link($cards[$art],'Ozon',$id,!empty($item['a'])?'Архив':'Каталог по снимку');
+    }
+    foreach (revision_match_snapshot('observed-offers.json')['offers'] ?? [] as $art=>$channels) {
+        foreach (['marketplace'=>'Маркет','ozon'=>'Ozon','avito'=>'Авито'] as $key=>$name) {
+            $offer = $channels[$key] ?? null;
+            if (!is_array($offer)) continue;
+            $cards[$art]['source'] ??= 'Площадки';
+            $cards[$art]['names'][] = (string)($offer['title'] ?? '');
+            $state = match (strtolower((string)($offer['status'] ?? ''))) {
+                'archived','archive'=>'Архив', 'on-sale','active'=>'В продаже по снимку',
+                'blocked'=>'Заблокирована по снимку', default=>'Снимок карточки',
+            };
+            revision_match_link($cards[$art],$name,$offer['id'] ?? '',$state);
+        }
+    }
+    foreach (revision_match_snapshot('site-data/import/data.json')['parts'] ?? [] as $part) {
+        $art = trim((string)($part['art'] ?? ''));
+        if ($art === '') continue;
+        $cards[$art]['source'] ??= 'Сайт';
+        $cards[$art]['names'][] = (string)($part['name'] ?? '');
+        $cards[$art]['pns'] = $part['pns'] ?? [];
+        $cards[$art]['photo'] = $part['photos'][0] ?? '';
+        revision_match_link($cards[$art],'Сайт',$art,'Каталог');
+    }
+    if (warehouse_catalog_has_table($db,'warehouse_catalog')) {
+        foreach ($db->query('SELECT art FROM warehouse_catalog') as $row) {
+            $cards[$row['art']]['source'] ??= 'Сайт';
+            revision_match_link($cards[$row['art']],'Сайт',$row['art'],'Каталог ERP');
+        }
+    }
+    $feed = data_root().'/sync-data/avito_src.xml';
+    if (is_file($feed)) {
+        $xml = (string)file_get_contents($feed);
+        for ($offset=0; ($start=strpos($xml,'<Ad>',$offset))!==false; $offset=$end+5) {
+            $end = strpos($xml,'</Ad>',$start);
+            if ($end===false) throw new DomainException('Снимок Авито неполный.');
+            $ad = substr($xml,$start,$end-$start);
+            if (!preg_match('~<Id>\s*(\d+)\s*</Id>~',$ad,$id)) continue;
+            $art = $id[1];
+            $cards[$art]['source'] ??= 'Площадки';
+            if (preg_match('~<Title>([^<]*)</Title>~',$ad,$title)) {
+                $cards[$art]['names'][] = html_entity_decode($title[1],ENT_QUOTES|ENT_XML1,'UTF-8');
+            }
+            if (empty($cards[$art]['photo']) && preg_match('~<Image url="([^"]+)"~',$ad,$photo)) {
+                $cards[$art]['photo'] = $photo[1];
+            }
+            preg_match('~<AvitoId>(\d+)</AvitoId>~',$ad,$item);
+            if (!isset($cards[$art]['links']['Авито:'.($item[1] ?? '')])) revision_match_link($cards[$art],'Авито',$item[1] ?? '','XML');
+        }
+    }
+    $v2 = stock_article_v2();
+    if ($v2) {
+        foreach ($v2->query('SELECT p.sku,p.name,p.pn,l.channel,l.external_id,l.status FROM products p
+            LEFT JOIN listings l ON l.product_id=p.id WHERE p.sku IS NOT NULL') as $row) {
+            $art = trim((string)$row['sku']);
+            if ($art==='') continue;
+            $cards[$art]['source'] = 'v2';
+            $cards[$art]['names'][] = (string)$row['name'];
+            $cards[$art]['pns'][] = (string)$row['pn'];
+            $channel = ['yandex'=>'Маркет','ozon'=>'Ozon','avito'=>'Авито'][$row['channel']] ?? '';
+            if ($channel!=='') revision_match_link($cards[$art],$channel,$row['external_id'],
+                $row['status']==='archived' ? 'Архив' : 'Привязка v2');
+        }
+    }
+    foreach ($db->query("SELECT DISTINCT json_extract(sale.value,'$[4]') art,json_extract(sale.value,'$[5]') name
+        FROM docs,json_each(docs.data,'$.rows') sale WHERE collection='mpsales' AND sale.type='array'") as $row) {
+        if (empty($row['art'])) continue;
+        $cards[$row['art']]['source'] ??= 'История';
+        $cards[$row['art']]['names'][] = (string)$row['name'];
+    }
+    foreach (revision_match_snapshot('sync-data/article-history.json') as $art) $cards[$art] ??= ['source'=>'История'];
+    if (warehouse_catalog_has_table($db,'stock_article_history')) {
+        foreach ($db->query('SELECT art FROM stock_article_history') as $row) $cards[$row['art']] ??= ['source'=>'История'];
+    }
+    return $cards;
+}
+
+function revision_match_candidates(PDO $db): Generator {
+    $cards = revision_match_cards($db);
+    $pns = stock_revision_pns($db);
+    $seen = [];
+    foreach ($db->query("SELECT id,data FROM docs WHERE collection='parts' ORDER BY id") as $row) {
+        $part = json_decode($row['data'],true,64,JSON_THROW_ON_ERROR);
+        $art = (string)($part['art'] ?? '');
+        $seen[$art] = true;
+        $card = $cards[$art] ?? [];
+        $card['source'] = 'ERP';
+        $card['id'] = (string)$row['id'];
+        $card['art'] = $art;
+        $card['part'] = $part;
+        $pn = $pns[$part['pnId'] ?? ''] ?? [];
+        $card['pns'] = [$pn['pn'] ?? '',$part['pnText'] ?? '',...($pn['alts'] ?? []),...($card['pns'] ?? [])];
+        foreach ($part['intakeResearch'] ?? [] as $evidence) {
+            if (in_array($evidence['field'] ?? '',['pn','fru'],true) && ($evidence['status'] ?? '')==='confirmed') {
+                $card['pns'][] = $evidence['value'] ?? '';
+            }
+        }
+        $card['category'] = trim((string)($part['category'] ?? '')) ?: ($pn['category'] ?? '');
+        $card['names'] = [$part['tname'] ?? '',...($card['names'] ?? [])];
+        revision_match_bindings($card,$part);
+        if (is_array($part['batchBindings'] ?? null)) revision_match_bindings($card,$part['batchBindings']);
+        yield $card;
+    }
+    foreach ($cards as $art=>$card) if (!isset($seen[$art])) yield $card+['art'=>(string)$art,'id'=>'','part'=>[]];
+}
+
+function revision_match_exact(PDO $db, string $field, string $text): bool {
+    $key = revision_match_key($text);
+    if ($key==='') return false;
+    foreach (revision_match_candidates($db) as $card) {
+        foreach ($card[$field] ?? [] as $value) {
+            if (is_string($value) && revision_match_key($value)===$key) return true;
+        }
+    }
+    return false;
+}
+
+function revision_match_pn_exists(PDO $db, string $pn): bool {
+    return revision_match_exact($db,'pns',$pn);
+}
+
+function revision_match_title_exists(PDO $db, string $title): bool {
+    return revision_match_exact($db,'names',$title);
+}
+
+function revision_match(PDO $db, string $query, int $limit = 40): array {
+    if (mb_strlen($query)>200 || $limit<1 || $limit>100) throw new InvalidArgumentException('Проверьте параметры поиска.');
+    $needle = revision_match_key($query);
+    if ($needle==='') return [];
+    $tokens = array_filter(array_map('revision_match_key',preg_split('/\s+/u',$query) ?: []),'strlen');
+    $sku = preg_match('/^[0-9]+$/D',trim($query)) ? ltrim(trim($query),'0') : '';
+    $hits = [];
+    foreach (revision_match_candidates($db) as $card) {
+        $part = $card['part'];
+        $art = $card['art'];
+        $names = array_values(array_filter($card['names'] ?? [],'is_string'));
+        $names = array_values(array_filter($names,'strlen'));
+        $numbers = array_values(array_filter(array_filter($card['pns'] ?? [],'is_string'),'strlen'));
+        $links = array_values($card['links'] ?? []);
+        $all = [$art,$part['ozonArt'] ?? '',$part['partManufacturer'] ?? '',$card['category'] ?? '',...$names,...$numbers,...array_column($links,'id')];
+        $score = 0;
+        if ($art!=='' && ($art===trim($query) || $art===$sku)) $score = 3;
+        elseif (in_array($needle,array_map('revision_match_key',$numbers),true)) $score = 2;
+        else {
+            $haystack = implode(' ',array_map('revision_match_key', array_map('strval',$all)));
+            foreach ($tokens as $token) if (!str_contains($haystack,$token)) continue 2;
+        }
+        $photo = (string)($part['webPhotos'][0] ?? $card['photo'] ?? '');
+        if (!preg_match('~^(?:https://shop.invalid)?(/img/[\w/-]+\.(?:jpe?g|png|webp))$~iD',$photo,$match)) $photo='';
+        else $photo=$match[1];
+        $title = $names[0] ?? $card['category'] ?? '';
+        $linkedNames = [];
+        if ($card['id']!=='' && trim((string)($part['tname'] ?? ''))==='') {
+            $variants = array_values(array_unique($names));
+            if (count($variants)>1) {
+                $linkedNames = $variants;
+                $title = $card['category'] ?: 'Сверить название';
+            }
+        }
+        $hits[] = ['id'=>$card['id'],'art'=>$art,'source'=>$card['source'],'tname'=>$title,'linkedNames'=>$linkedNames,
+            'pn'=>$numbers[0] ?? '','status'=>!empty($part['orderShipped']) ? 'shipped' : (string)($part['status'] ?? ''),
+            'placeId'=>(string)($part['placeId'] ?? ''),'location'=>(string)($part['location'] ?? ''),
+            'qty'=>$card['id']==='' ? 0 : warehouse_catalog_units($part),'hold'=>!empty($part['hold']),
+            'links'=>$links,'photo'=>$photo,'rank'=>$score*2+(int)($card['id']!=='')];
+    }
+    usort($hits,static fn($a,$b)=>$b['rank']<=>$a['rank'] ?: strnatcmp($a['art'],$b['art']));
+    return array_slice($hits,0,$limit);
+}

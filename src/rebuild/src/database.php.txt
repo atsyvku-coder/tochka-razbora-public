@@ -1,0 +1,131 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use DomainException;
+use PDO;
+use PDOStatement;
+
+// Only the transaction helper is needed. It has no configuration or network side effects.
+require_once __DIR__.'/../../project/stock-data/movements.php';
+
+function sql(PDO $db, string $sql, array $params = []): PDOStatement
+{
+    $q = $db->prepare($sql);
+    $q->execute($params);
+    return $q;
+}
+
+function one(PDO $db, string $sql, array $params = []): ?array
+{
+    return sql($db, $sql, $params)->fetch() ?: null;
+}
+
+function field(array $command, string $key, int $max = 128, bool $required = true): string
+{
+    $value = $command[$key] ?? '';
+    if (!is_string($value) || mb_strlen($value) > $max || preg_match('/[\x00-\x08\x0b\x0c\x0e-\x1f]/', $value)) {
+        throw new DomainException("Проверьте значение поля $key.");
+    }
+    $value = trim($value);
+    if ($required && $value === '') throw new DomainException("Заполните поле $key.");
+    return $value;
+}
+
+function connect(string $path): PDO
+{
+    $db = new PDO('sqlite:'.$path, null, null, [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $db->exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
+    return $db;
+}
+
+function schema(PDO $db): void
+{
+    $db->exec(<<<'SQL'
+    CREATE TABLE IF NOT EXISTS items(
+        art TEXT PRIMARY KEY, title TEXT NOT NULL, pn TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS boxes(
+        id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, title TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS units(
+        id TEXT PRIMARY KEY, art TEXT NOT NULL REFERENCES items, box_id TEXT NOT NULL REFERENCES boxes,
+        status TEXT NOT NULL CHECK(status IN ('free','reserved','shipped','returning','sold','repair','written_off')),
+        defect TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+        order_id TEXT REFERENCES orders, checked_at INTEGER, version INTEGER NOT NULL DEFAULT 1,
+        CHECK(status NOT IN ('reserved','shipped','returning') OR order_id IS NOT NULL),
+        CHECK(status != 'free' OR order_id IS NULL)
+    );
+    CREATE INDEX IF NOT EXISTS unit_pool ON units(art,status,id);
+    CREATE TABLE IF NOT EXISTS orders(
+        id TEXT PRIMARY KEY, channel TEXT NOT NULL, account TEXT NOT NULL, external_id TEXT NOT NULL,
+        listing_id TEXT NOT NULL REFERENCES listings, art TEXT NOT NULL REFERENCES items,
+        qty INTEGER NOT NULL CHECK(qty>0), state TEXT NOT NULL, units TEXT NOT NULL,
+        picked TEXT NOT NULL, received TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
+        UNIQUE(channel,account,external_id)
+    );
+    CREATE TABLE IF NOT EXISTS movements(
+        id INTEGER PRIMARY KEY, unit_id TEXT REFERENCES units, kind TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL, order_id TEXT REFERENCES orders
+    );
+    CREATE TABLE IF NOT EXISTS commands(
+        id TEXT PRIMARY KEY, signature TEXT NOT NULL, result TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS closed_commands(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS listings(
+        id TEXT PRIMARY KEY, art TEXT NOT NULL REFERENCES items, channel TEXT NOT NULL, account TEXT NOT NULL,
+        external_id TEXT NOT NULL, warehouse TEXT NOT NULL, sku TEXT NOT NULL, offer TEXT NOT NULL,
+        unit_id TEXT REFERENCES units, verified INTEGER NOT NULL DEFAULT 1,
+        UNIQUE(channel,account,warehouse,external_id),
+        CHECK(unit_id IS NULL OR channel IN ('site','avito'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS listing_pool ON listings(channel,account,warehouse,art,ifnull(unit_id,''));
+    CREATE UNIQUE INDEX IF NOT EXISTS ozon_sku ON listings(account,warehouse,sku) WHERE channel='ozon';
+    CREATE TABLE IF NOT EXISTS sync_jobs(
+        listing_id TEXT PRIMARY KEY REFERENCES listings, revision INTEGER NOT NULL,
+        target INTEGER NOT NULL CHECK(target>=0), phase TEXT NOT NULL, priority INTEGER NOT NULL,
+        due INTEGER NOT NULL, attempted INTEGER, sent INTEGER, actual INTEGER, reserved INTEGER,
+        checked_at INTEGER, risk INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS sync_schedule ON sync_jobs(priority,due);
+    CREATE TABLE IF NOT EXISTS sync_events(
+        id INTEGER PRIMARY KEY, listing_id TEXT NOT NULL REFERENCES listings, revision INTEGER NOT NULL,
+        kind TEXT NOT NULL, qty INTEGER, created_at INTEGER NOT NULL, message TEXT NOT NULL
+    );
+    SQL);
+}
+
+// Same selection for an incoming order and an outgoing stock calculation.
+function eligible(PDO $db, array $listing): array
+{
+    $sql = "SELECT id FROM units WHERE art=? AND status='free' AND order_id IS NULL AND ";
+    if ($listing['unit_id'] === null) {
+        return sql($db, $sql."defect='' ORDER BY id", [$listing['art']])->fetchAll(PDO::FETCH_COLUMN);
+    }
+    return sql($db, $sql."defect<>'' AND id=?", [$listing['art'], $listing['unit_id']])->fetchAll(PDO::FETCH_COLUMN);
+}
+
+function snapshot(PDO $db): array
+{
+    $state = ['sales'=>saleSnapshot($db), 'returns'=>returnSnapshot($db)];
+    foreach (['items'=>'art', 'boxes'=>'code', 'units'=>'id', 'orders'=>'rowid DESC', 'movements'=>'id DESC LIMIT 200'] as $table=>$sort) {
+        $state[$table] = $db->query("SELECT * FROM $table ORDER BY $sort")->fetchAll();
+    }
+    foreach ($state['orders'] as &$order) {
+        foreach (['units','picked','received'] as $key) {
+            $order[$key] = json_decode($order[$key], true, flags: JSON_THROW_ON_ERROR);
+        }
+    }
+    $state['listings'] = $db->query("SELECT l.*, j.target,j.revision,j.phase,j.attempted,j.sent,j.actual,
+        j.reserved,j.message,j.risk,j.checked_at FROM listings l JOIN sync_jobs j ON j.listing_id=l.id
+        ORDER BY l.art,l.unit_id,l.channel")->fetchAll();
+    foreach ($state['listings'] as &$listing) {
+        $listing['confirmed'] = $listing['phase'] === 'confirmed' && $listing['verified'] === 1;
+        $listing['risk'] = (bool)$listing['risk'];
+    }
+    return $state;
+}

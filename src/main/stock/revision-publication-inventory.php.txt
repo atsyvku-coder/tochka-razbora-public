@@ -1,0 +1,206 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/revision-physical.php';
+
+/** Once per donor for the entire box, using the same distributions as donorEcon/partCost. */
+function revision_publication_unit_cost(PDO $db,array $p,array &$donors,string $mode): ?float {
+    if (($p['status']??'')==='defect') return null;
+    $explicit=$p['intakePricing']['unitCost']??$p['unitCost']??null;
+    if (is_numeric($explicit) && (float)$explicit>=0) return (float)$explicit;
+    $id=(string)($p['donorId']??'');
+    if ($id==='') return null;
+    if (!isset($donors[$id])) {
+        $d=warehouse_catalog_document($db,'donors',$id);
+        $aggregate=['count'=>0,'value'=>0];
+        if ($d && empty($d['lot']) && !empty($d['cost'])) {
+            $q=$db->prepare("SELECT data FROM docs WHERE collection='parts' AND json_extract(data,'$.donorId')=?");
+            $q->execute([$id]);
+            while (($raw=$q->fetchColumn())!==false) {
+                $row=json_decode($raw,true,64,JSON_THROW_ON_ERROR);
+                if (($row['status']??'')==='defect') continue;
+                $count=warehouse_catalog_units($row);
+                $aggregate['count']+=$count;
+                $aggregate['value']+=($row['status']??'')==='sold' ?
+                    (float)($row['soldPrice']??0)-(float)($row['saleCost']??0) : (float)($row['price']??0)*$count;
+            }
+        }
+        $donors[$id]=[$d,$aggregate];
+    }
+    [$d,$aggregate]=$donors[$id];
+    // Unknown procurement costs remain blank for the external researcher.
+    if (!empty($d['lot'])) return (float)($d['unitCost']??0)>0?(float)$d['unitCost']:null;
+    if (empty($d['cost'])) return null;
+    $total=(float)$d['cost']+(float)($d['extraCost']??0);
+    if ($mode==='equal') return $aggregate['count']?round($total/$aggregate['count']):null;
+    $price=(float)(($p['status']??'')==='sold'?($p['soldPrice']??0):($p['price']??0));
+    return $price>0 && $aggregate['value']>0?round($total*$price/$aggregate['value']):null;
+}
+
+function revision_publication_inventory(PDO $db,string $box): array {
+    $result=$control=$donors=[];
+    if (!stock_photo_id($box) || (stock_place_row($db,$box)['kind']??'')!=='box') throw new DomainException('Выберите коробку.');
+    if (!warehouse_catalog_has_table($db,'stock_revision_batches')) return [];
+    $q=$db->prepare("SELECT data FROM stock_revision_batches WHERE state='closed' AND json_extract(data,'$.box')=? AND json_extract(data,'$.physical')=1 ORDER BY rowid");
+    $q->execute([$box]);
+    while (($raw=$q->fetchColumn())!==false) {
+        $batch=json_decode($raw,true,64,JSON_THROW_ON_ERROR);
+        if (empty($batch['parent'])) $control=[];
+        foreach ($batch['rows'] as $row) {
+            $unit=(string)$row['id'];
+            if (isset($batch['checked'][$unit])) $control[$unit]=$row;
+        }
+    }
+    if (!$control) return [];
+    $cards=revision_match_cards($db);
+    $boxAddress=stock_place_label($db,$box);
+    // Compare the box with the warehouse without counting shipped or returned units twice.
+    $physical=$digests=$known=[];
+    $parts=$db->query("SELECT id,data FROM docs WHERE collection='parts' ORDER BY id");
+    while ($doc=$parts->fetch(PDO::FETCH_ASSOC)) {
+        $part=json_decode($doc['data'],true,64,JSON_THROW_ON_ERROR);
+        $key=(string)($part['art']??'');
+        if ($key==='') continue;
+        $digests[$key][]=hash('sha256',$doc['id'].'|'.$doc['data']);
+        if (in_array($part['status']??'',['stock','listed'],true) ||
+            (($part['status']??'')==='reserved' && empty($part['orderShipped']))) {
+            $physical[$key]=($physical[$key]??0)+warehouse_catalog_units($part);
+        }
+        foreach (['ozonPid'=>'ozon','avitoId'=>'avito'] as $field=>$channel) {
+            if (!empty($part[$field])) $known[$key][$channel][]=(string)$part[$field];
+        }
+    }
+    $bindings=revision_match_snapshot('sync-data/listing-bindings.json');
+    $map=revision_match_snapshot('sync-data/map.json');
+    $places=stock_place_map($db);
+    $mode=warehouse_catalog_document($db,'settings','main')['costMode']??'price';
+    foreach ($control as $unit=>$row) {
+        $art=(string)$row['art'];
+        if (!preg_match('/^[0-9]{1,12}$/D',$art)) continue;
+        $p=warehouse_catalog_document($db,'parts',(string)$unit);
+        $same=$p && (string)($p['art']??'')===$art;
+        $ref=warehouse_catalog_document($db,'revisionPublicationFacts',$art);
+        if (!isset($result[$art])) {
+            $facts=$same?stock_listing_facts($db,$p):[];
+            $result[$art]=[
+                'art'=>$art,'title'=>$row['tname']?:($p['category']??''),'pn'=>trim((string)($facts['primary']??''))?:($row['pn']??''),
+                'description'=>(string)($p['descr']??''),'category'=>(string)($p['category']??''),
+                'condition'=>(string)($p['condition']??''),'models'=>$facts['models']??[],
+                'partNumbers'=>$facts['numbers']??[],'attributes'=>array_filter([
+                    'category'=>$p['category']??null,'condition'=>$p['condition']??null,
+                    'brand'=>$facts['brand']??null,'manufacturer'=>$facts['manufacturer']??null,
+                    'fit'=>implode(', ',$facts['fit']??[]),
+                ],static fn($v)=>$v!==null && $v!==''),
+                'compatibility'=>$ref['compatibility']??[],'seo'=>$ref['seo']??[],
+                'prices'=>array_filter(['avito'=>$p['price']??null,'site'=>$p['sitePrice']??null,
+                    'ozon'=>$p['ozonPrice']??null,'ym'=>$p['ymPrice']??null], 'is_numeric'),
+                'boxCode'=>$places[$box]['code']??$box,'address'=>$boxAddress,
+                'physical'=>$physical[$art]??0,'reserved'=>0,'held'=>0,'displaced'=>0,
+                'unitIds'=>[],'freeUnitIds'=>[],'checked'=>0,'free'=>0,'cost'=>null,'unitCosts'=>[],
+                'channels'=>revision_channel_statuses($db,$art,$cards),
+            ];
+        }
+        $item=&$result[$art];
+        $item['checked']++;
+        if (!$same) { unset($item); continue; }
+        $item['unitIds'][]=(string)$unit;
+        foreach ($p['intakeResearch']??[] as $record) {
+            if (($record['field']??'')!=='model'||($record['status']??'')!=='confirmed'||empty($record['source'])||empty($record['value'])) continue;
+            $model=['model'=>$record['value'],'source'=>$record['source']];
+            if (!in_array($model,$item['compatibility'],true)) $item['compatibility'][]=$model;
+        }
+        $item['unitCosts'][$unit]=revision_publication_unit_cost($db,$p,$donors,$mode);
+        $label=physical_label($db,(string)$unit);
+        $placed=stock_revision_box_of($places,(string)($p['placeId']??''))===$box;
+        if (!$placed || !$label || $label['box']!==$box || warehouse_catalog_units($p)!==1) $item['displaced']++;
+        if (($p['status']??'')==='reserved' && empty($p['orderShipped'])) $item['reserved']++;
+        if (!empty($p['hold']) || !empty($p['avitoStockHold'])) $item['held']++;
+        $digests[$art][]=[$unit,$label];
+        if ($label && $label['box']===$box && (int)$label['approved']===1 && empty($p['orderShipped'])
+            && empty($p['stockOrderId']) && empty($p['dealId']) && empty($p['avitoStockHold'])
+            && warehouse_catalog_units($p)===1 && warehouse_catalog_available($p)===1
+            && stock_revision_box_of($places,(string)($p['placeId']??''))===$box) {
+            $item['freeUnitIds'][]=(string)$unit;
+            $item['free']++;
+        }
+        unset($item);
+    }
+    $peers=[];
+    if (function_exists('revision_evidence_codes')) foreach ($result as $entry) {
+        foreach (revision_evidence_codes($entry['pn'])['board'] as $code=>$value) $peers[$code][]=$entry['art'];
+    }
+    foreach ($result as &$item) {
+        $art=$item['art'];
+        $shared=[];
+        if ($peers) foreach (revision_evidence_codes($item['pn'])['board'] as $code=>$value) {
+            $shared=array_merge($shared,$peers[$code]);
+        }
+        $item['sharedPn']=array_values(array_diff(array_unique($shared),[$art]));
+        $ref=warehouse_catalog_document($db,'revisionPublicationFacts',$art);
+        // Keep physical identity separate. No overlays on the identity passed to a channel worker.
+        $base=array_intersect_key($item,array_flip(['title','description','pn','attributes','compatibility','seo']));
+        $item['erp']=array_replace($base,array_intersect_key($ref,$base));
+        $item['erp']['prices']=$ref['prices']??[];
+        foreach (['ozon'=>'ozon_pid','avito'=>'avito'] as $ch=>$key) {
+            $ids=$known[$art][$ch]??[];
+            foreach ([$map[$art][$key]??null,$bindings[$art][$key]??null,
+                $map[$art]['sale_ids'][$ch]??null,$bindings[$art]['sale_ids'][$ch]??null] as $v) {
+                if (is_scalar($v) && preg_match('/^[1-9][0-9]*$/D',(string)$v)) $ids[]=(string)$v;
+            }
+            $item['bindingIds'][$ch]=array_values(array_unique($ids));
+        }
+        $item['guard']=hash('sha256',json_encode([$boxAddress,$digests[$art]??[],$ref,$item['erp'],$item['unitCosts'],
+            $item['bindingIds'],$item['freeUnitIds'],$item['checked'],$item['physical']],JSON_THROW_ON_ERROR));
+        $costs=array_unique($item['unitCosts'],SORT_STRING);
+        if (count($costs)===1) $item['cost']=reset($costs);
+    }
+    unset($item);
+    return $result;
+}
+
+/** Store only the owner's accepted reference material. Live channel listings have their own approval. */
+function revision_publication_apply_enrichment(PDO $db,string $art,array $unitIds,array $approved,string $batch=''): void {
+    $before=warehouse_catalog_document($db,'revisionPublicationFacts',$art);
+    $entries=$before['compatibility']??[];
+    foreach ($approved['compatibility']??[] as $record) if (!in_array($record,$entries,true)) $entries[]=$record;
+    // A previously downloaded publication bundle must not overwrite an explicit internal decision.
+    $seo=array_filter($approved['seo']??[], 'strlen');
+    $history=$batch!=='' && warehouse_catalog_has_table($db,'revision_publication_history');
+    if ($history && $seo) {
+        $prior=$db->prepare("SELECT after_json FROM revision_publication_history WHERE art=? AND mode='erp'");
+        $prior->execute([$art]);
+        while (($raw=$prior->fetchColumn())!==false) {
+            $seo=array_diff_key($seo,json_decode($raw,true,40,JSON_THROW_ON_ERROR)['seo']??[]);
+        }
+    }
+    $next=['compatibility'=>$entries,'seo'=>array_replace($before['seo']??[],$seo)];
+    $next+=$before;
+    $prev=$changed=[];
+    foreach (['compatibility','seo'] as $key) if (($before[$key]??[])!==$next[$key]) {
+        $prev[$key]=$before[$key]??[];
+        $changed[$key]=$next[$key];
+    }
+    if ($changed) {
+        stock_save_document($db,'revisionPublicationFacts',$art,$next);
+        if ($history) {
+            $db->prepare("INSERT INTO revision_publication_history(batch,art,at,actor,reason,mode,before_json,after_json)
+                VALUES(?,?,?,'owner','Приём итоговых файлов','final',?,?)")
+                ->execute([$batch,$art,gmdate('c'),json_encode($prev,JSON_THROW_ON_ERROR),json_encode($changed,JSON_THROW_ON_ERROR)]);
+        }
+    }
+    if (!$entries || empty($approved['pn'])) return;
+    $seen=[];
+    foreach ($unitIds as $unit) {
+        $p=warehouse_catalog_document($db,'parts',(string)$unit);
+        $id=(string)($p['pnId']??'');
+        if ($id==='' || isset($seen[$id]) || (string)($p['art']??'')!==$art) continue;
+        $seen[$id]=true;
+        $pn=warehouse_catalog_document($db,'pns',$id);
+        if (!$pn || revision_match_key($pn['pn']??'')!==revision_match_key($approved['pn'])) continue;
+        $list=$pn['publicationCompatibility']??[];
+        foreach ($approved['compatibility'] as $record) if (!in_array($record,$list,true)) $list[]=$record;
+        if ($list!==($pn['publicationCompatibility']??[])) {
+            $pn['publicationCompatibility']=$list;
+            stock_save_document($db,'pns',$id,$pn);
+        }
+    }
+}

@@ -1,0 +1,119 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use PDO;
+
+function syncLog(PDO $db, array $job, string $kind, ?int $qty, string $message, int $now): void
+{
+    sql($db, 'INSERT INTO sync_events(listing_id,revision,kind,qty,created_at,message) VALUES(?,?,?,?,?,?)',
+        [$job['id'], $job['revision'], $kind, $qty, $now, $message]);
+}
+
+// Always called inside the inventory transaction. Each listing owns exactly one current job.
+function planStock(PDO $db, int $now): void
+{
+    $rows = $db->query('SELECT l.*,j.target,j.revision FROM listings l LEFT JOIN sync_jobs j ON l.id=j.listing_id')->fetchAll();
+    foreach ($rows as $listing) {
+        $qty = count(eligible($db, $listing));
+        if ($listing['target'] === $qty) continue;
+        $priority = $qty === 0 ? 0 : ($listing['target'] > $qty ? 1 : 3);
+        $listing['revision'] = ($listing['revision'] ?? 0) + 1;
+        sql($db, "INSERT INTO sync_jobs(listing_id,revision,target,phase,priority,due,risk,message)
+            VALUES(?,?,?,'pending',?,?,?,'Ожидает проверки')
+            ON CONFLICT(listing_id) DO UPDATE SET revision=excluded.revision,target=excluded.target,
+            phase='pending',priority=excluded.priority,due=excluded.due,risk=excluded.risk,
+            message=excluded.message,attempted=NULL,sent=NULL",
+            [$listing['id'],$listing['revision'],$qty,$priority,$now,(int)($priority < 2)]);
+        syncLog($db, $listing, 'target', $qty, '', $now);
+    }
+}
+
+// Callbacks may arrive after an in-flight order changed the job. A stale response must
+// never acknowledge or overwrite the new revision. API calls run outside transactions.
+function saveJob(PDO $db, array $job, array $patch, int $now, ?string $event = null): bool
+{
+    return stock_transaction($db, static function () use ($db,$job,$patch,$now,$event) {
+        $set = implode(',', array_map(static fn($field)=>"$field=?", array_keys($patch)));
+        $changed = sql($db, "UPDATE sync_jobs SET $set WHERE listing_id=? AND revision=? AND phase=?",
+            [...array_values($patch), $job['id'], $job['revision'], $job['phase']])->rowCount();
+        if (!$changed) return false;
+        if ($event !== null) {
+            $qty = $event === 'attempt' ? $job['target'] : ($patch['actual'] ?? $job['target']);
+            syncLog($db, $job, $event, $qty, $patch['message'] ?? '', $now);
+        }
+        if ($patch['phase'] === 'blocked' || (!$job['verified'] && isset($patch['checked_at']))) {
+            sql($db, 'UPDATE listings SET verified=? WHERE id=?', [(int)($patch['phase'] !== 'blocked'),$job['id']]);
+        }
+        return true;
+    });
+}
+
+function syncStep(PDO $db, Channel $channel, int $now): bool
+{
+    $job = one($db, 'SELECT l.*,j.* FROM sync_jobs j JOIN listings l ON j.listing_id=l.id
+        WHERE j.due<=? ORDER BY j.priority,j.due,j.listing_id LIMIT 1', [$now]);
+    if (!$job) return false;
+    $qty = $job['target'];
+    try {
+        $reading = $channel->read($job);
+        verifyIdentity($job, $reading);
+        $actual = $reading['actual'] ?? null;
+        $reserved = $reading['reserved'] ?? null;
+        if (!is_int($actual) || $actual < 0 || !is_int($reserved) || $reserved < 0 ||
+            !is_bool($reading['purchasable'] ?? null)) {
+            throw new Unavailable('Площадка вернула неполный ответ.');
+        }
+        // Free stock already excludes the platform reserve. Never subtract it twice.
+        $facts = ['actual'=>$actual, 'reserved'=>$reserved, 'checked_at'=>$now];
+        if ($actual === $qty && $reading['purchasable'] === ($qty > 0)) {
+            saveJob($db, $job, $facts + ['phase'=>'confirmed','priority'=>4,'due'=>$now+4,'risk'=>0,
+                'message'=>$qty ? 'Остаток подтверждён' : 'Покупка закрыта'], $now,
+                $job['phase'] === 'confirmed' ? null : 'confirmed');
+            return true;
+        }
+
+        if ($job['phase'] === 'confirmed') {
+            // Periodic reconciliation catches a late positive write even after a confirmed zero.
+            // A lower external number can indicate a new order. Do not reopen sales blindly.
+            $decrease = $qty === 0 || $actual > $qty;
+            saveJob($db, $job, $facts + [
+                'phase'=>$decrease ? 'pending' : 'review', 'priority'=>$decrease ? ($qty === 0 ? 0 : 1) : 2,
+                'due'=>$now+2, 'risk'=>1, 'message'=>$decrease
+                    ? 'Остаток снова изменился. Устраняем риск повторной продажи.'
+                    : 'Остаток уменьшился на площадке. Проверьте заказы.',
+            ], $now, 'drift');
+            return true;
+        }
+
+        // Acknowledgements can precede actual purchase closure. Give a sent zero
+        // time to take effect, then retry only after another independent read.
+        if (($qty === 0 && $job['phase'] === 'sent') ||
+            ($qty > 0 && (!in_array($job['phase'], ['pending','blocked'], true) ||
+            $qty === $actual && !$reading['purchasable']))) {
+            saveJob($db, $job, $facts + ['phase'=>'review','priority'=>2,'due'=>$now+3,'risk'=>1,
+                'message'=>'Количество или доступность не подтверждены. Повторяем проверку.'], $now,
+                $job['phase'] === 'review' ? null : 'review');
+            return true;
+        }
+
+        // Record uncertainty before dispatch, including the crash window after remote commit.
+        if (!saveJob($db, $job, $facts + ['phase'=>'unknown','attempted'=>$qty,'priority'=>2,
+            'due'=>$now+3,'risk'=>1,'message'=>'Отправка без подтверждения. Проверяем площадку.'], $now, 'attempt')) {
+            return true;
+        }
+        $job['phase'] = 'unknown';
+        $channel->send($job, $qty);
+        saveJob($db, $job, ['phase'=>'sent','sent'=>$qty,'priority'=>2,'due'=>$now,
+            'message'=>'Отправлено. Ждём независимой проверки.'], $now,'sent');
+    } catch (IdentityConflict $e) {
+        saveJob($db, $job, ['phase'=>'blocked','priority'=>2,'due'=>$now+5,'risk'=>1,
+            'message'=>$e->getMessage()], $now, $job['phase'] === 'blocked' ? null : 'blocked');
+    } catch (Unavailable $e) {
+        $phase = $job['phase'] === 'confirmed' ? 'review' : $job['phase'];
+        saveJob($db, $job, ['phase'=>$phase,'priority'=>2,'due'=>$now+3,'risk'=>1,
+            'message'=>$e->getMessage()], $now, $job['message'] === $e->getMessage() ? null : 'unavailable');
+    }
+    return true;
+}

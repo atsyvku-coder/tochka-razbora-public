@@ -1,0 +1,206 @@
+<?php
+declare(strict_types=1);
+
+function batch_listing_preview(array $data, string $article = ''): array {
+    $name = $data['name'];
+    $numbers = array_values(array_unique(array_filter([$data['pn'], ...$data['numbers']])));
+    $models = array_column(array_filter($data['models'], static fn($model) => $model['evidence'] !== ''), 'name');
+    $laptopBrand = explode(' ', $models[0] ?? '', 2)[0];
+    $marketText = stock_market_description($name, $laptopBrand, $article, $data['pn'], $numbers,
+        $models, array_values(array_filter([$data['fit']])), $data['defect']);
+    $channels = $data['channels'];
+    $type = oz_stock_type($data['category'], $name);
+    $uj890Dvd = ($data['action'] ?? '') === 'new'
+        && oz_stock_uj890_dvd($data['category'], $data['brand'] ?? '', $data['pn'], $data['execution'] ?? '');
+    $condition = mb_strtolower($data['condition']);
+    $excluded = !$type || preg_match('~плох|неисправ|нерабоч|брак~u', $condition) === 1;
+    return [
+        'avito' => in_array('avito', $channels, true) ? [
+            'title' => avito_title($data['title'] ?: $name),
+            'text' => stock_avito_description($name, '', $data['defect'], $article ?: 'будет назначен', $models, $numbers, $laptopBrand),
+            'price' => $data['prices']['avito'],
+        ] : null,
+        'ozon' => !$excluded && in_array('ozon', $channels, true) ? [
+            'title' => $data['marketplaceTitle'] ?: $name, 'text' => $marketText, 'annotation' => oz_description_markup($marketText),
+            'price' => $data['prices']['ozon'], 'category' => $uj890Dvd ? OZ_UJ890_DVD_CAT : OZ_CAT,
+            'type' => $uj890Dvd ? OZ_UJ890_DVD_TYPE : $type,
+            'customs' => $uj890Dvd ? OZ_UJ890_DVD_CUSTOMS : oz_stock_customs($data['category'], $name),
+            'packagingSuggestion' => listing_package_template($data['category'], $name),
+        ] : null,
+        'marketplace' => !$excluded && in_array('marketplace', $channels, true) ? [
+            'title' => $data['marketplaceTitle'] ?: $name, 'text' => $marketText,
+            'price' => $data['prices']['marketplace'], 'category' => YM_NOTEBOOK_CATEGORY,
+        ] : null,
+        'ozonExcluded' => $excluded,
+    ];
+}
+
+function batch_normalize(string $value): string {
+    return (string)preg_replace('~[^A-ZА-ЯЁ0-9]~u', '', mb_strtoupper($value));
+}
+
+function batch_photo_order(string $partId, array $photos): array {
+    $order = [];
+    foreach ($photos as $photo) {
+        if (!is_string($photo) || !preg_match('~^[0-9a-f]{64}$~D', $photo)) throw new DomainException('Неизвестный идентификатор фото.');
+        $file = (defined('INTAKE_WEB') ? tr_intake_vault() : data_root() . '/images') . '/' . $photo;
+        $info = is_file($file) ? @getimagesize($file) : false;
+        if (!$info || $info[0] * $info[1] > 42000000) throw new DomainException('Фото не читается или превышает 42 Мп.');
+        $image = @imagecreatefromstring((string)file_get_contents($file));
+        if (!$image) throw new DomainException('Фото не удалось подготовить.');
+        $long = max(imagesx($image), imagesy($image));
+        if ($long > 1500) {
+            $scaled = imagescale($image, max(1, (int)round(1500 * imagesx($image) / $long)), max(1, (int)round(1500 * imagesy($image) / $long)));
+            if (!$scaled) throw new RuntimeException('Не удалось уменьшить фото.');
+            $image = $scaled;
+        }
+        ob_start();
+        try {
+            if (!imagejpeg($image, null, 86)) throw new RuntimeException('Не удалось создать складское фото.');
+            $jpeg = (string)ob_get_contents();
+        } finally {
+            ob_end_clean();
+        }
+        $digest = hash('sha256', $jpeg);
+        $target = warehouse_catalog_photo_path($partId, $digest);
+        $folder = dirname($target);
+        if (!is_dir($folder) && !mkdir($folder, 0700, true) && !is_dir($folder)) throw new RuntimeException('Нет папки складских фото.');
+        if (strlen($jpeg) > STOCK_PHOTO_LIMIT) throw new DomainException('Фото после обработки превышает 1 МБ.');
+        if (!is_file($target)) {
+            $temp = tempnam($folder, '.photo-');
+            if ($temp === false) throw new RuntimeException('Ошибка записи фото.');
+            try {
+                if (file_put_contents($temp,$jpeg) !== strlen($jpeg) || !rename($temp,$target)) throw new RuntimeException('Ошибка записи фото.');
+            } finally { if (is_file($temp)) unlink($temp); }
+        }
+        $order[] = $digest;
+    }
+    return $order;
+}
+
+function batch_part_research(array $data): array {
+    $research = array_map(static fn($model) => ['field' => 'model', 'status' => 'confirmed', 'value' => $model['name'],
+        'source' => $model['evidence'], 'fit' => $data['fit']], $data['models']);
+    foreach ($data['numbers'] as $number) {
+        $research[] = ['field' => 'pn', 'status' => 'confirmed', 'value' => $number, 'source' => $data['identityEvidence']];
+    }
+    return $research;
+}
+
+function batch_store_row(PDO $db, array $job, ?array $plan = null): array {
+        $key = $job['key'];
+        if (!preg_match('~^[a-f0-9]{64}$~D', $key)) throw new DomainException('Некорректный ключ операции.');
+        $data = $job['data'];
+        $receiptId = 'batch-' . $key;
+        $cabinet = defined('INTAKE_CABINET');
+        $id = $cabinet ? 'unit-' . substr(hash('sha256', $key . ':0'), 0, 24) : $receiptId;
+        $prior = warehouse_catalog_document($db, 'batchPreparations', $receiptId);
+        if ($prior) {
+            if ($prior['version'] !== $job['version']) throw new DomainException('Эта строка уже была подготовлена в другой версии.');
+            return $prior;
+        }
+        if (!$data['physical'] || $data['qty'] < 1 || !in_array($data['action'], ['new', 'add', 'restore'], true)) {
+            throw new DomainException('Складскую операцию и количество должен подтвердить владелец.');
+        }
+        $article = $data['article'];
+        $matches = warehouse_catalog_article_rows($db, $article);
+        $history = defined('INTAKE_WEB') && $data['action'] === 'restore' ? tr_intake_history($db,$article)
+            : warehouse_catalog_document($db, 'batchHistory', $article);
+        if ($data['action'] === 'restore' && ($matches || !$history)) {
+            throw new DomainException('Для восстановления нужна историческая карточка и свободный прежний артикул.');
+        }
+        if ($data['action'] === 'add' && !$matches) throw new DomainException('Прежняя складская карточка не найдена.');
+        if ($cabinet && $article !== '') intake_check_orders($db, $article);
+        if ($cabinet && $data['action'] === 'restore') intake_check_restoration($db,$article,$history['bindings'] ?? []);
+        foreach ($data['units'] as $label) {
+            if (preg_match('/^TR1[UP]/i',trim((string)$label))) {
+                throw new DomainException('Это внутренний QR склада. Найдите экземпляр в ведомости без повторного поступления.');
+            }
+        }
+        $units = array_map('batch_normalize', $data['units']);
+        if (($data['action'] !== 'new' || $units) && count(array_unique($units)) !== $data['qty']) {
+            throw new DomainException('Нужны разные метки всех экземпляров.');
+        }
+        $records = $db->query("SELECT part.data, json_extract(pn.data,'$.pn') AS linked_pn FROM docs part
+            LEFT JOIN docs pn ON pn.collection='pns' AND pn.id=json_extract(part.data,'$.pnId')
+            WHERE part.collection='parts'");
+        $already = [];
+        $number = $data['action'] === 'new' ? batch_normalize($data['pn']) : '';
+        foreach ($records as $record) {
+            $part = json_decode($record['data'], true, 64, JSON_THROW_ON_ERROR);
+            if (!empty($part['physicalLabel'])) $already[] = batch_normalize($part['physicalLabel']);
+            if ($number === '' || ($number !== batch_normalize((string)($part['pnText'] ?? '')) &&
+                $number !== batch_normalize((string)($record['linked_pn'] ?? '')))) continue;
+            if (empty($part['batchExecution']) || batch_normalize($data['execution']) === batch_normalize($part['batchExecution'])) {
+                throw new DomainException('PN уже есть в складе. Проверьте прежний артикул.');
+            }
+        }
+        if (array_intersect($units, $already)) throw new DomainException('Физическая единица уже есть в складе.');
+        $unitIds = $cabinet ? array_map(static fn($index) => 'unit-' . substr(hash('sha256', $key . ':' . $index), 0, 24),
+            range(0, $data['qty'] - 1)) : [$id];
+        $saveUnit = $db->prepare('INSERT OR IGNORE INTO batch_units VALUES(?, ?)');
+        foreach ($units as $index => $unit) {
+            $saveUnit->execute([$unit, $cabinet ? $unitIds[$index] : $id]);
+            if ($saveUnit->rowCount() !== 1) throw new DomainException('Физическая единица уже передана в склад.');
+        }
+        if ($data['action'] === 'new') [$article] = stock_allocate_articles($db, 1, $plan);
+        $before = warehouse_catalog_article_quantity($db, $article);
+        $preview = batch_listing_preview($data, $article);
+        if (!defined('INTAKE_WEB') && $preview['ozonExcluded'] && in_array('ozon', $data['channels'], true)) {
+            throw new DomainException('Деталь исключена из Ozon по правилам магазина.');
+        }
+        $prices = $job['approvedPrices'] ?? $data['prices'];
+        $bindings = $history['bindings'] ?? [];
+        // Mark additional pieces as separate held stock rows under the existing article.
+        // Leave the primary document, its photos, prices, orders and bindings untouched.
+        $part = [
+            'art' => $article, 'tname' => $data['name'], 'category' => $data['category'], 'condition' => $data['condition'],
+            'partManufacturer' => $data['brand'],
+            'pnText' => $data['pn'], 'ownerMarking' => $job['marking'], 'batchExecution' => $data['execution'],
+            'intakeBatch' => $job['sourceBox'] ?? $job['box'], 'intakeResearch' => batch_part_research($data), 'defect' => $data['defect'],
+            'qty' => $data['qty'], 'status' => 'stock', 'location' => '', 'hold' => true,
+            'price' => $prices['avito'] ?? '', 'batchPrices' => $prices, 'batchBindings' => $bindings,
+            'intakePhotoOrder' => $job['preparedPhotos'] ?? batch_photo_order($id, $job['photos']),
+        ];
+        if ($cabinet && $data['action'] === 'new') $part = stock_prepare_new_intake($part);
+        if ($cabinet && defined('INTAKE_WEB') && $data['action'] === 'new') {
+            $package = $data['package'] ?? null;
+            if ($package !== null) {
+                stock_validate_economy_package($package);
+                $part['economyPackage'] = $package;
+                $part['economyPackageEstimated'] = false;
+            }
+            $kit = $data['kit'] ?? '';
+            if (is_string($kit) && $kit !== '') $part['ozonContents'] = $kit;
+        }
+        if ($matches) {
+            $primary = array_filter($matches, static fn($part) => empty($part['splitFrom']));
+            if (count($primary) !== 1) throw new DomainException('Нужна однозначная прежняя складская карточка.');
+            $part['splitFrom'] = array_key_first($primary);
+        }
+        if ($cabinet) {
+            $part['intakePricing'] = ['approved' => $prices];
+            $part['donorId'] = $job['donor'] ?? 'intake-stock';
+            $part['intakeIdentityReviewed'] = true;
+            $part['intakeReceipt'] = $receiptId;
+            $part['qty'] = 1;
+            foreach ($unitIds as $index => $unitId) {
+                if (warehouse_catalog_document($db, 'parts', $unitId)) throw new DomainException('ID единицы уже занят.');
+                $unitPart = $part;
+                if ($index > 0) $unitPart['splitFrom'] = $part['splitFrom'] ?? $id;
+                if (isset($data['units'][$index])) $unitPart['physicalLabel'] = $data['units'][$index];
+                stock_save_part($db, $unitId, [], $unitPart, 'batch-preparation');
+            }
+        } else {
+            stock_save_part($db, $id, [], $part, 'batch-preparation');
+        }
+        stock_article_add_history($db, [$article], true);
+        $after = warehouse_catalog_article_quantity($db, $article);
+        if ($before !== $after) throw new LogicException('Подготовка изменила доступность.');
+        $receipt = ['article' => (string)$article, 'qty' => $data['qty'], 'available' => $after, 'partId' => $id,
+            'action' => $data['action'], 'version' => $job['version'], 'bindings' => $bindings, 'preview' => $preview,
+            'at' => gmdate(DATE_ATOM)];
+        if ($cabinet) $receipt += ['units'=>$unitIds, 'box'=>$job['box'], 'checks'=>[], 'admitted'=>[], 'receiptId'=>$receiptId];
+        stock_save_document($db, 'batchPreparations', $receiptId, $receipt);
+        return $receipt;
+}

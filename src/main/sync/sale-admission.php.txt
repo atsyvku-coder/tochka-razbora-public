@@ -1,0 +1,1630 @@
+<?php
+declare(strict_types=1);
+
+const SALE_ADMISSION_OBSERVATION_TTL = 900;
+const SALE_ADMISSION_IMPORT_MAX_AGE = 129600;
+const SALE_ADMISSION_DRAIN_MIN = 900;
+const SALE_ADMISSION_ZERO_RETRY = 300;
+const SALE_ADMISSION_SHARED_CHANNELS = ['ozon','ym','avito'];
+const SALE_ADMISSION_PREFLIGHT_RETRIES = 2;
+
+function sale_admission_has_table(PDO $db, bool $initialized = false): bool {
+    static $known;
+    $known ??= new WeakMap();
+    if ($initialized) return $known[$db] = true;
+    return $known[$db] ??= warehouse_catalog_has_table($db, 'sale_admissions');
+}
+
+function sale_admission_init(PDO $db): void {
+    $db->exec("CREATE TABLE IF NOT EXISTS sale_admissions (
+        id TEXT PRIMARY KEY, art TEXT NOT NULL, channel TEXT NOT NULL,
+        status TEXT NOT NULL, next_at INTEGER NOT NULL, data TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS sale_admission_active_art ON sale_admissions(art) WHERE status<>'closed';
+    CREATE INDEX IF NOT EXISTS sale_admission_due ON sale_admissions(next_at,id) WHERE status<>'closed';
+    CREATE INDEX IF NOT EXISTS sale_admission_article_channel ON sale_admissions(art,channel);");
+    if (warehouse_catalog_has_table($db, 'order_inbox')) {
+        $db->exec('CREATE INDEX IF NOT EXISTS sale_admission_inbox_offer ON order_inbox(offer,first_seen)');
+    }
+    sale_admission_has_table($db, true);
+}
+
+function sale_admission_get(PDO $db, string $value, bool $byArt = false): ?array {
+    if (!sale_admission_has_table($db)) return null;
+    $column = $byArt ? "art=? AND status<>'closed'" : 'id=?';
+    $query = $db->prepare("SELECT data FROM sale_admissions WHERE $column");
+    $query->execute([$value]);
+    $record = $query->fetchColumn();
+    return $record === false ? null : json_decode($record, true, 48, JSON_THROW_ON_ERROR);
+}
+
+function sale_admission_active_articles(PDO $db): array {
+    if (!sale_admission_has_table($db)) return [];
+    return array_fill_keys($db->query("SELECT art FROM sale_admissions WHERE status<>'closed'")->fetchAll(PDO::FETCH_COLUMN), true);
+}
+
+function sale_admission_for_source(PDO $db, string $art, string $reference): ?array {
+    if (!sale_admission_has_table($db)) return null;
+    $query = $db->prepare("SELECT data FROM sale_admissions WHERE art=?
+        AND json_extract(data,'$.source')=? ORDER BY rowid DESC LIMIT 1");
+    $query->execute([$art, $reference]);
+    $record = $query->fetchColumn();
+    return $record === false ? null : json_decode($record, true, 48, JSON_THROW_ON_ERROR);
+}
+
+function sale_admission_save(PDO $db, array $row): void {
+    $db->prepare("INSERT INTO sale_admissions (id,art,channel,status,next_at,data) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET status=excluded.status,next_at=excluded.next_at,data=excluded.data")
+        ->execute([$row['id'], $row['art'], $row['channel'], $row['status'], $row['nextAt'],
+            json_encode($row, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
+}
+
+function sale_admission_view(array $row): array {
+    $observed = $row['observed'] ?? ['status'=>'unknown'];
+    $view = ['admissionId'=>$row['id'], 'art'=>$row['art'], 'channel'=>$row['channel'] === 'ym' ? 'marketplace' : $row['channel'],
+        'status'=>$row['status'], 'closing'=>$row['closing'], 'reasons'=>$row['reasons'], 'maxQty'=>$row['maxQty'],
+        'remainingQty'=>$row['remaining'], 'observed'=>$observed, 'issue'=>$row['issue'] ?? null,
+        'zeroConfirmedAt'=>$row['zeroAt'] ?? null, 'closingSince'=>$row['closingSince'] ?? null,
+        'closeCause'=>$row['closeCause'] ?? null, 'recoverRoute'=>($row['issue'] ?? '') === 'original_route_unavailable' ? ($row['route'] ?? null) : null];
+    if (sale_admission_is_shared($row)) {
+        $fields = array_fill_keys(['observed','zeroPending','zeroAt','issue','openingDiagnostic'],true);
+        $view['mode'] = $row['mode'];
+        if (sale_admission_early_99041($row)) $view['profile'] = $row['profile'];
+        $view['routes'] = array_map(static fn(array $route): array => array_intersect_key($route,$fields),$row['routes']);
+        if (isset($row['preflightRetry'])) $view['preflightRetry'] = $row['preflightRetry'];
+    }
+    return $view;
+}
+
+function sale_admission_is_shared(array $row): bool {
+    return ($row['mode'] ?? null) === 'shared-single-unit';
+}
+
+function sale_admission_early_99041(array $row): bool {
+    return ($row['profile'] ?? null) === 'ozon-market-early-99041';
+}
+
+function sale_admission_live_99041(array $row): bool {
+    return sale_admission_early_99041($row) && ($row['status'] ?? null) === 'open' && empty($row['closing']);
+}
+
+function sale_admission_waiting_avito_started(array $row): bool {
+    if (!sale_admission_waiting_avito($row) || ($row['closing'] ?? true) || ($row['remaining'] ?? null) !== 1) return false;
+    $market = $row['routes']['ym'] ?? [];
+    $attempt = $market['attemptedAt'] ?? null;
+    return is_int($attempt) && ($market['positiveAckAt'] ?? null) === $attempt &&
+        is_int($row['proof']['observedAt'] ?? null) && is_int($row['proof']['validUntil'] ?? null) &&
+        $attempt >= $row['proof']['observedAt'] && $attempt < $row['proof']['validUntil'];
+}
+
+function sale_admission_shared_channels(bool $early,bool $adoptAvito = false): array {
+    // Market is attempted first so a later Ozon import cannot expose it before its order window exists.
+    return !$early ? SALE_ADMISSION_SHARED_CHANNELS : ($adoptAvito ? ['avito','ym','ozon'] : ['ym','ozon']);
+}
+
+function sale_admission_supports_scope(array $row, array $config): bool {
+    $warehouse = (string)($config[$row['channel'] === 'ozon' ? 'ozon_wh' : 'ym_warehouse'] ?? '');
+    if ($warehouse === '' || $row['warehouse'] !== $warehouse ||
+        $row['scope'] !== publication_stock_scope($row['channel'], $config)) return false;
+    return match ($row['channel']) {
+        'ozon' => !empty($config['ozon_client']) && !empty($config['ozon_key']),
+        'ym' => publication_market_scope($config) !== null && !empty($config['ym_campaign'])
+            && (!isset($row['route']) || ($row['route']['ym_campaign'] ?? '') === (string)$config['ym_campaign']),
+        default => false,
+    };
+}
+
+/** The privileged local publisher must atomically replace this closed data file. */
+function sale_admission_registry(): array {
+    $dir = data_dir();
+    $path = $dir . '/sale-admission-evidence.json';
+    clearstatcache(true, $path);
+    if (is_link($dir) || realpath($dir) !== realpath(dirname(__DIR__, 3) . '/sync-data') ||
+        !is_file($path) || is_link($path)) {
+        throw new DomainException('Нет подтверждения адресной изоляции SKU и склада.');
+    }
+    $meta = @stat($path);
+    $parent = @stat($dir);
+    if (!$meta || !$parent || $meta['size'] > 262144 ||
+        (PHP_OS_FAMILY !== 'Windows' && (($meta['mode'] & 0027) !== 0 ||
+            ($parent['mode'] & 0027) !== 0 || $meta['uid'] !== $parent['uid']))) {
+        throw new DomainException('Недоступен закрытый реестр доказательств.');
+    }
+    try {
+        $raw = @file_get_contents($path, false, null, 0, 262145);
+        if (!is_string($raw) || strlen($raw) > 262144) throw new JsonException();
+        $records = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+        if (!is_array($records)) throw new JsonException();
+        return $records;
+    } catch (JsonException $error) {
+        throw new DomainException('Реестр доказательств повреждён или прочитан не полностью.', 0, $error);
+    }
+}
+
+function sale_admission_evidence(string $art, string $channel, int $now): array {
+    $proof = sale_admission_registry()[$art][$channel] ?? null;
+    if (!is_array($proof)) throw new DomainException('Нет подтверждения адресной изоляции SKU и склада.');
+    if (($proof['offerId'] ?? null) !== $art ||
+        !is_string($proof['listingId'] ?? null) || $proof['listingId'] === '' || $proof['listingId'] === '0' ||
+        !is_int($proof['observedAt'] ?? null) || !is_int($proof['validUntil'] ?? null) ||
+        $proof['observedAt'] > $now || $proof['observedAt'] < $now - SALE_ADMISSION_OBSERVATION_TTL ||
+        $proof['validUntil'] <= $now || $proof['validUntil'] > $proof['observedAt'] + SALE_ADMISSION_OBSERVATION_TTL ||
+        !is_int($proof['price'] ?? null) || $proof['price'] <= 0 ||
+        ($proof['listingReady'] ?? null) !== true || ($proof['ordersClear'] ?? null) !== true ||
+        ($proof['siteClear'] ?? null) !== true || ($proof['avitoClear'] ?? null) !== true ||
+        ($proof['postOrderRouteVerified'] ?? null) !== true) {
+        throw new DomainException('Истекла или неполна сверка карточки, цены, заказов либо соседних каналов.');
+    }
+    $market = $proof['marketImport'] ?? [];
+    if (!is_array($market) || !in_array($market['method'] ?? '', ['sku-filter','unmapped-warehouse'], true) ||
+        ($market['offerId'] ?? null) !== $art || !is_string($market['marketWarehouse'] ?? null) ||
+        !is_string($market['ozonWarehouse'] ?? null) || !is_string($market['reference'] ?? null) ||
+        $market['reference'] === '' || !is_int($market['importCompletedAt'] ?? null) ||
+        $market['importCompletedAt'] < $now - SALE_ADMISSION_IMPORT_MAX_AGE ||
+        $market['importCompletedAt'] > $proof['observedAt'] ||
+        $proof['observedAt'] - $market['importCompletedAt'] > SALE_ADMISSION_IMPORT_MAX_AGE ||
+        ($market['exclusionVerified'] ?? null) !== true || ($market['otherOffersUnaffected'] ?? null) !== true) {
+        throw new DomainException('Адресное исключение из импорта остатков Маркета и результат завершённого импорта не подтверждены.');
+    }
+    if (($proof['issuer'] ?? null) !== 'stock-owner' || !is_array($proof['checks'] ?? null)) {
+        throw new DomainException('Не указан проверяемый источник подтверждений допуска.');
+    }
+    foreach (['listing','orders','site','avito','returns','otherScopes'] as $name) {
+        $check = $proof['checks'][$name] ?? [];
+        if (!is_array($check) || ($check['offerId'] ?? null) !== $art || ($check['scope'] ?? null) === '' ||
+            !is_string($check['scope'] ?? null) || !is_string($check['reference'] ?? null) || $check['reference'] === '' ||
+            !is_int($check['at'] ?? null) || $check['at'] > $proof['observedAt'] ||
+            $check['at'] < $now - SALE_ADMISSION_OBSERVATION_TTL) {
+            throw new DomainException('Неполное подтверждение области или происхождения: ' . $name . '.');
+        }
+    }
+    return $proof;
+}
+
+function sale_admission_route(array $config): array {
+    $route = [];
+    foreach (['ozon_client','ozon_wh','ym_business','ym_campaign','ym_warehouse','avito_id'] as $key) {
+        $route[$key] = (string)($config[$key] ?? '');
+    }
+    return $route;
+}
+
+function sale_admission_route_digest(array $config): string {
+    return hash('sha256', json_encode(sale_admission_route($config),JSON_THROW_ON_ERROR));
+}
+
+function sale_admission_guard_config(array $before, array $after): void {
+    $fields = ['ozon_client','ozon_wh','ozon_key','ym_business','ym_campaign','ym_warehouse','ym_key',
+        'avito_id','avito_secret','enabled','dry'];
+    $pick = array_fill_keys($fields,true);
+    if (array_intersect_key($before,$pick) == array_intersect_key($after,$pick)) return;
+    $db = sale_admission_reader();
+    if (!$db) throw new DomainException('Склад недоступен для проверки маршрута.');
+    if (warehouse_catalog_has_table($db,'revision_channel_routes')) {
+        require_once __DIR__.'/revision-channels.php';
+        revision_channel_guard_config($db,$before,$after);
+    }
+    if (!sale_admission_has_table($db)) return;
+    foreach ($db->query("SELECT data FROM sale_admissions WHERE status<>'closed'")->fetchAll(PDO::FETCH_COLUMN) as $raw) {
+        $row = json_decode($raw,true,48,JSON_THROW_ON_ERROR);
+        $pinned = $row['route'] ?? [];
+        $restoring = $pinned && sale_admission_route($before) !== $pinned && sale_admission_route($after) === $pinned;
+        $recoveringKey = ($row['issue'] ?? '') === 'original_route_unavailable' && !empty($row['closing']) &&
+            $pinned && sale_admission_route($after) === $pinned;
+        if ((!$restoring && !$recoveringKey) || empty($after['enabled']) || !empty($after['dry'])) {
+            throw new DomainException('Сначала завершите отзыв активных допусков. При аварии восстановите исходный маршрут.');
+        }
+    }
+}
+
+function sale_admission_binding_lock(): mixed {
+    $lock = @fopen(data_dir() . '/listing-bindings.json.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+        if ($lock) fclose($lock);
+        throw new DomainException('Идёт запись привязок. Повторите после её окончания.');
+    }
+    return $lock;
+}
+
+function sale_admission_binding(): array {
+    $path = data_dir() . '/listing-bindings.json';
+    try {
+        return publication_bindings_cache(is_file($path)
+            ? json_decode((string)@file_get_contents($path),true,48,JSON_THROW_ON_ERROR) : []);
+    } catch (JsonException | TypeError $error) {
+        throw new DomainException('Не удалось подтвердить реестр привязок.',0,$error);
+    }
+}
+
+function sale_admission_validate_routes(array $row, array $proof, array $config, array $map): void {
+    $art = $row['art'];
+    if (!sale_admission_supports_scope($row, $config) ||
+        $proof['marketImport']['marketWarehouse'] !== (string)($config['ym_warehouse'] ?? '') ||
+        $proof['marketImport']['ozonWarehouse'] !== (string)($config['ozon_wh'] ?? '') ||
+        ($proof['peerScope'] ?? null) !== publication_stock_scope($row['channel'] === 'ozon' ? 'ym' : 'ozon', $config)) {
+        throw new DomainException('Изменился склад или кабинет площадки.');
+    }
+    if ($proof['checks']['listing']['scope'] !== $row['scope'] ||
+        $proof['checks']['otherScopes']['scope'] !== sale_admission_route_digest($config)) {
+        throw new DomainException('Область доказательств не совпадает с текущими маршрутами продажи.');
+    }
+    $part = $map[$art] ?? [];
+    $field = publication_binding_field($row['channel']);
+    $binding = (string)(sale_admission_binding()[$art][$field] ?? '');
+    $mapBinding = (string)($part['sale_ids'][$row['channel']] ?? $binding);
+    $boundOffer = (string)($part['offer_ids'][$row['channel']] ?? $art);
+    if ($binding !== $row['listingId'] || $mapBinding !== $binding || $boundOffer !== $art ||
+        in_array('unknown', $part['sale_hold'] ?? [], true)) {
+        throw new DomainException('Привязка объявления неоднозначна или операция по карточке ещё не сверена.');
+    }
+    $avito = (string)($part['avito'] ?? '');
+    $feedId = (string)($part['feed_id'] ?? $art);
+    foreach ([data_dir() . '/avito_src.xml', dirname(__DIR__) . '/avito.xml'] as $path) {
+        if (!is_file($path)) continue;
+        [, $ads] = publication_avito_index((string)file_get_contents($path));
+        if (isset($ads[$art]) || isset($ads[$feedId]) || ($avito !== '' && isset($ads[$avito]))) {
+            throw new DomainException('Артикул или связанное объявление присутствует в XML Авито.');
+        }
+    }
+}
+
+function sale_admission_guard_part(PDO $db, array $before, array $after): void {
+    $columns = ['art','ozonArt','qty','status','placeId','location','condition','hold','intakeReceipt',
+        'intakeSaleApproval','intakeIdentityReviewed','stockOrderId','avitoStockHold','dealId','grade','orderShipped'];
+    if ($before && $after && array_intersect_key($before, array_flip($columns)) ==
+        array_intersect_key($after, array_flip($columns))) return;
+    foreach (array_unique([(string)($before['art'] ?? ''), (string)($after['art'] ?? '')]) as $art) {
+        if ($art !== '' && sale_admission_get($db, $art, true)) {
+            throw new DomainException('Сначала отзовите допуск и дождитесь подтверждения защитного нуля.');
+        }
+    }
+}
+
+function sale_admission_units(PDO $db, array $row, bool $complete): array {
+    $units = [];
+    foreach (warehouse_catalog_article_rows($db, $row['art']) as $id => $part) {
+        $id = (string)$id;
+        if (!isset($row['units'][$id])) {
+            if (warehouse_catalog_available($part) > 0) return [];
+            continue;
+        }
+        $stamp = $row['units'][$id];
+        if (isset($row['spent'][$id]) || !sale_admission_unit_matches($part, $stamp)) continue;
+        $units[$id] = $part;
+    }
+    return $complete && count($units) !== count($row['units']) ? [] : $units;
+}
+
+function sale_admission_unit_matches(array $part, array $stamp): bool {
+    return ($part['status'] ?? '') === 'stock' && !empty($part['hold']) &&
+        warehouse_catalog_units($part) === 1 && ($part['placeId'] ?? '') === $stamp['placeId'] &&
+        ($part['location'] ?? '') === $stamp['location'] && ($part['condition'] ?? '') === $stamp['condition'] &&
+        ($part['intakeReceipt'] ?? '') === $stamp['receiptId'] &&
+        ($stamp['receiptId'] === '' || !empty($part['intakeIdentityReviewed'])) &&
+        (empty($part['grade']) || (int)$part['grade'] > 2) &&
+        !preg_match('~неисправ|нерабоч|брак|сломан|плох|на запчасти~iu', $stamp['condition']) &&
+        empty($part['stockOrderId']) && empty($part['avitoStockHold']) && empty($part['dealId']) && empty($part['orderShipped']);
+}
+
+/** Old offers are relevant to the safety check, without authorizing a stock movement. */
+function sale_admission_order_scope(string $art, array $map): array {
+    $offers = $map[$art]['offer_ids'] ?? [];
+    return ["(offer=? OR (platform='ozon' AND (offer=NULLIF(?, '') OR offer IN (
+        SELECT NULLIF(TRIM(json_extract(data,'$.ozonArt')), '') FROM docs WHERE collection='parts'
+        AND CAST(json_extract(data,'$.art') AS TEXT)=?))) OR (platform='ym' AND offer=NULLIF(?, '')))",
+        [$art, trim((string)($offers['ozon'] ?? '')), $art, trim((string)($offers['ym'] ?? ''))]];
+}
+
+function sale_admission_check_inbox(PDO $db, string $art, array $map, ?string $avitoListing = null, bool $requireGlobalHistory = true): void {
+    if (!warehouse_catalog_has_table($db, 'order_inbox') || !warehouse_catalog_has_table($db, 'order_inbox_gaps')) {
+        throw new DomainException('Состояние входящих заказов не подтверждено.');
+    }
+    [$scope, $params] = sale_admission_order_scope($art,$map);
+    if ($avitoListing !== null) {
+        $scope = "($scope OR (platform='avito' AND item_key=?))";
+        $params[] = 'avito-listing:'.$avitoListing;
+    }
+    $query = $db->prepare("SELECT 1 FROM order_inbox WHERE $scope AND (
+        phase IN ('','reserved','shipped') OR (phase='sold' AND reason<>'')
+        OR reason IN ('missing_sku','unknown_sku','late_match_review','alias_review','quantity_review','outage_review','admission_order_review')) LIMIT 1");
+    $query->execute($params);
+    if ($query->fetchColumn() || ($requireGlobalHistory &&
+        $db->query('SELECT 1 FROM order_inbox_gaps WHERE covered_at<until_at LIMIT 1')->fetchColumn())) {
+        throw new DomainException('Есть открытый заказ, строка на сверке или непокрытый интервал опроса.');
+    }
+}
+
+function sale_admission_create(PDO $db, array $input, array $source, int $now): array {
+    if (sale_admission_is_shared($input)) {
+        return sale_admission_shared_create($db,$input,$source,$now);
+    }
+    $id = $input['operationId'] ?? null;
+    $maxQty = $input['maxQty'] ?? null;
+    $unitIds = $input['unitIds'] ?? null;
+    $selected = $input['channel'] ?? '';
+    $channel = match ($selected) { 'ozon'=>'ozon', 'marketplace'=>'ym', 'avito'=>'avito', default=>'' };
+    if (!is_string($id) || !preg_match('/^[A-Za-z0-9_-]{16,80}$/D', $id) ||
+        !is_array($unitIds) || !array_is_list($unitIds) || !$unitIds || count($unitIds) > 40 ||
+        !is_int($maxQty) || $maxQty < 1 || $maxQty > count($unitIds) || $channel === '') {
+        throw new DomainException('Укажите площадку, проверенные единицы, лимит и идентификатор операции.');
+    }
+    if ($channel === 'avito') throw new DomainException('Действует пауза заказов Авито.');
+    foreach ($unitIds as $unitId) if (!is_string($unitId) || !isset($source['units'][$unitId])) {
+        throw new DomainException('Единицы из подтверждённой складской записи не совпадают.');
+    }
+    if (count($unitIds) !== count(array_unique($unitIds))) throw new DomainException('Единица выбрана дважды.');
+    sort($unitIds, SORT_STRING);
+    $art = $source['art'];
+    $fingerprint = hash('sha256', json_encode([$art, $channel, $source['reference'], $source['price'], $unitIds, $maxQty], JSON_THROW_ON_ERROR));
+    $prior = sale_admission_get($db, $id);
+    if ($prior) {
+        if ($prior['fingerprint'] !== $fingerprint) throw new DomainException('Идентификатор уже использован для другого запроса.');
+        return $prior;
+    }
+    if ($channel === 'ym' && market_sales_paused(cfg())) throw new DomainException(MARKET_SALES_PAUSED_MESSAGE);
+    if (sale_admission_get($db, $art, true)) throw new DomainException('У этого физического остатка уже есть действующий допуск.');
+
+    $state = jload('state');
+    if (!empty($state['pending_stocks'][$art]) || !empty($state['stock_dispatch'][$art])) {
+        throw new DomainException('Сначала завершите прежнюю отправку остатков по артикулу.');
+    }
+    foreach (['ozon','ym'] as $sourceChannel) {
+        $lastPoll = $state['last_poll'][$sourceChannel] ?? 0;
+        if (!is_int($lastPoll) || $lastPoll <= 0 || $lastPoll < $now - 900) {
+            throw new DomainException('Нет свежего полного штатного опроса двух площадок.');
+        }
+    }
+    $map = jload('map');
+    sale_admission_check_inbox($db, $art, $map);
+    $proof = sale_admission_evidence($art, $channel, $now);
+    if ($proof['validUntil'] <= $now + SALE_ADMISSION_ZERO_RETRY) {
+        throw new DomainException('До окончания проверки слишком мало времени для безопасной отправки.');
+    }
+    if ($proof['price'] !== $source['price']) throw new DomainException('Цена площадки отличается от согласованной.');
+    $config = cfg();
+    $row = ['id'=>$id, 'art'=>$art, 'channel'=>$channel, 'source'=>$source['reference'], 'owner'=>'owner',
+        'price'=>$source['price'], 'listingId'=>$proof['listingId'], 'warehouse'=>$proof['warehouse'] ?? '',
+        'scope'=>$proof['scope'] ?? '', 'route'=>sale_admission_route($config), 'proof'=>$proof, 'fingerprint'=>$fingerprint, 'units'=>array_intersect_key($source['units'], array_fill_keys($unitIds,true)),
+        'maxQty'=>$maxQty, 'remaining'=>$maxQty, 'spent'=>[], 'status'=>'queued', 'closing'=>false, 'reasons'=>[],
+        'nextAt'=>$now, 'attemptedAt'=>null, 'positiveSettled'=>false, 'observed'=>['status'=>'unknown']];
+    sale_admission_validate_routes($row, $proof, $config, $map);
+    if (!sale_admission_units($db, $row, true)) {
+        throw new DomainException('Состав и состояние подтверждённых единиц изменились.');
+    }
+    stock_enroll_article($db, $art);
+    $row['revision'] = warehouse_catalog_sync_revisions($db)[$art];
+    sale_admission_save($db, $row);
+    return $row;
+}
+
+function sale_admission_shared_proof(array $config,int $now,bool $early = false,bool $adoptAvito = false,bool $started = false): array {
+    if (($config['shared_sale_admission_99041'] ?? null) !== true || empty($config['enabled']) || !empty($config['dry'])) {
+        throw new DomainException('Совместное открытие ждёт адресного подтверждения внешних маршрутов.');
+    }
+    $proof = sale_admission_registry()[$early ? '_sharedEarly' : '_shared']['99041'] ?? [];
+    $observed = $proof['observedAt'] ?? null;
+    $until = $proof['validUntil'] ?? null;
+    $import = $proof['marketImport'] ?? [];
+    $completed = $import['completedAt'] ?? null;
+    $importChecked = $early
+        ? ($import['ownerAcceptedPendingIsolation'] ?? null) === true && publication_market_scope($config,true) !== null
+        : ($import['isolated'] ?? null) === true && (string)($config['ym_warehouse'] ?? '') === '9900003' &&
+            is_int($completed) && $completed <= $observed && $completed >= $now - SALE_ADMISSION_IMPORT_MAX_AGE;
+    if (($proof['issuer'] ?? null) !== 'stock-owner' || ($proof['offerId'] ?? null) !== '99041' ||
+        !is_int($observed) || $observed <= 0 || $observed > $now ||
+        !is_int($until) || $until <= $observed || $until > $observed + SALE_ADMISSION_OBSERVATION_TTL ||
+        (!$started && ($observed < $now - SALE_ADMISSION_OBSERVATION_TTL || $until <= $now + SALE_ADMISSION_ZERO_RETRY)) ||
+        ($proof['siteClear'] ?? null) !== true || ($proof['avitoFeedClear'] ?? null) !== true ||
+        !$importChecked || ($import['offerId'] ?? null) !== '99041' || ($import['marketWarehouse'] ?? null) !== '9900003' ||
+        ($import['ozonWarehouse'] ?? null) !== (string)($config['ozon_wh'] ?? '') ||
+        !is_string($import['reference'] ?? null) || trim($import['reference']) === '') {
+        throw new DomainException('Внешние маршруты, условие импорта или срок подтверждения не проверены.');
+    }
+    $routes = $proof['routes'] ?? [];
+    $channels = sale_admission_shared_channels($early,$adoptAvito);
+    if (!is_array($routes) || count($routes) !== count($channels) || array_diff($channels,array_keys($routes))) {
+        throw new DomainException('Нужны все отдельно подтверждённые маршруты выбранного допуска.');
+    }
+    $selection = ['art'=>'99041','maxQty'=>1,'routes'=>$routes];
+    if ($early) {
+        $selection['profile'] = 'ozon-market-early-99041';
+        $selection['adoptAvito'] = $adoptAvito;
+    }
+    foreach ($channels as $channel) {
+        $route = $routes[$channel];
+        if (!is_array($route) || !sale_admission_shared_scope($selection,$channel,$config) ||
+            !is_int($route['price'] ?? null) || $route['price'] <= 0 || !is_string($route['reference'] ?? null) || trim($route['reference']) === '' ||
+            ($early && $route['price'] !== ($channel === 'avito' ? 541 : 1701)) ||
+            ($route['listingReady'] ?? null) !== true ||
+            ($route['beforeAvailable'] ?? null) !== (int)($adoptAvito && $channel === 'avito') ||
+            ($route['ordersAndReturnsClear'] ?? null) !== true || ($route['postOrderRouteVerified'] ?? null) !== true) {
+            throw new DomainException('Нет полного подтверждения одного из маршрутов совместного допуска.');
+        }
+    }
+    return $proof;
+}
+
+function sale_admission_shared_runtime_proof(array $row,array $config,int $now): array {
+    $early = sale_admission_early_99041($row);
+    $started = sale_admission_waiting_avito_started($row);
+    if (sale_admission_live_99041($row) && !sale_admission_waiting_avito($row)) return $row['proof'];
+    $proof = sale_admission_shared_proof($config,$now,$early,$early && ($row['adoptAvito'] ?? null) === true,$started);
+    if ($started && $proof !== $row['proof']) throw new DomainException('Утверждённое подтверждение начатого допуска изменилось.');
+    return $proof;
+}
+
+function sale_admission_shared_avito_orders_ready(array $config,array $state,string $listing,int $now): bool {
+    $epoch = $config['avito_order_epoch'] ?? null;
+    $conflictSince = $config['three_channel_conflict_pilot']['99041'] ?? null;
+    $articles = $config['avito_order_articles'] ?? null;
+    return is_int($conflictSince) && $conflictSince > 0 && $conflictSince <= $now &&
+        is_int($epoch) && $epoch > 0 && $epoch <= $now && is_array($articles) &&
+        in_array('99041',$articles,true) && ($state['avito_orders'] ?? null) === 'ok' &&
+        ($state['avito_order_epoch'] ?? null) === $epoch && ($state['avito_order_articles']['99041'] ?? null) === $listing;
+}
+
+function sale_admission_early_99041_orders_ready(array $config,array $map,int $now,?array $avitoProof = null,?array $state = null): bool {
+    $since = $config['three_channel_conflict_pilot']['99041'] ?? null;
+    if (!is_int($since) || $since <= 0 || $since > $now || empty($config['tg_token']) || empty($config['tg_chat'])) return false;
+    if ($avitoProof === null) {
+        return empty($map['99041']['avito']) && empty($map['99041']['sale_ids']['avito']) && empty(sale_admission_binding()['99041']['avito']);
+    }
+    $state ??= jload('state');
+    $first = $state[AVITO_FIRST_99041] ?? [];
+    $opened = $first['openedAt'] ?? null;
+    $published = $first['publishedAt'] ?? null;
+    $listing = $avitoProof['listingId'] ?? null;
+    $zeroAt = $avitoProof['apiZeroAt'] ?? null;
+    $importAt = $avitoProof['importFinishedAt'] ?? null;
+    $observedZeroAt = $avitoProof['observedZeroAt'] ?? null;
+    if (!is_int($opened) || !is_int($published) || $opened < 2 || $published < $opened || $published > $now ||
+        !is_int($zeroAt) || !is_int($importAt) || !is_int($observedZeroAt) || $zeroAt < $published ||
+        $importAt <= $zeroAt || $observedZeroAt < $importAt || $observedZeroAt > $now ||
+        $since > $opened || ($avitoProof['openedAt'] ?? null) !== $opened ||
+        ($first['listing'] ?? null) !== $listing || ($map[99041]['avito'] ?? null) !== $listing ||
+        ($first['proof'] ?? null) !== ($config[AVITO_FIRST_99041] ?? []) ||
+        ($state['avito_order_epoch'] ?? null) !== $opened - 1 ||
+        ($config['avito_order_epoch'] ?? ($opened - 1)) !== $opened - 1) return false;
+    return sale_admission_shared_avito_orders_ready(
+        $config + ['avito_order_epoch'=>$opened-1,'avito_order_articles'=>['99041']],$state,$listing,$now
+    ) && sale_admission_early_avito_feed_verified($avitoProof,$config,$map);
+}
+
+function sale_admission_early_avito_feed_verified(array $proof,array $config,array $map): bool {
+    $pinned = $config[AVITO_FIRST_99041] ?? [];
+    $hash = $proof['adSha256'] ?? null;
+    $listing = $proof['listingId'] ?? null;
+    if (($map[99041]['feed_id'] ?? null) !== '99041' || !is_string($listing) || $listing === '' ||
+        ($map[99041]['avito'] ?? null) !== $listing ||
+        ($pinned['unitId'] ?? null) !== AVITO_FIRST_99041_UNIT || !is_string($hash) ||
+        !preg_match('/^[a-f0-9]{64}$/D',$hash) || ($pinned['adSha256'] ?? null) !== $hash ||
+        ($proof['contentOnly'] ?? null) !== true || ($proof['nextImportKeptApiZero'] ?? null) !== true ||
+        ($proof['noOtherStockFeed'] ?? null) !== true ||
+        !is_string($proof['zeroImportReference'] ?? null) || trim($proof['zeroImportReference']) === '') return false;
+    foreach ([data_dir().'/avito_src.xml',dirname(__DIR__).'/avito.xml'] as $file) {
+        if (!is_file($file) || is_link($file)) return false;
+        [, $ads] = publication_avito_index((string)file_get_contents($file));
+        if (!isset($ads[99041]) || !avito_first_99041_ad_matches($ads[99041],$pinned)) return false;
+    }
+    return true;
+}
+
+function sale_admission_waiting_avito(array $row): bool {
+    return sale_admission_early_99041($row) && ($row['waitAvito'] ?? null) === true;
+}
+
+function sale_admission_waiting_avito_feed(array $proof,array $config,array $map,array $state,int $now,bool $requirePublic): bool {
+    $first = $state[AVITO_FIRST_99041] ?? [];
+    $pinned = $config[AVITO_FIRST_99041] ?? [];
+    $opened = $first['openedAt'] ?? null;
+    $published = $first['publishedAt'] ?? null;
+    $since = $config['three_channel_conflict_pilot'][99041] ?? null;
+    $listing = $first['listing'] ?? '';
+    if (($proof['ownerAcceptedUnassignedListing'] ?? null) !== true ||
+        !is_string($proof['reference'] ?? null) || trim($proof['reference']) === '' ||
+        ($map[99041]['feed_id'] ?? null) !== '99041' || ($map[99041]['avito'] ?? '') !== $listing ||
+        ($pinned['unitId'] ?? null) !== AVITO_FIRST_99041_UNIT || ($first['proof'] ?? null) !== $pinned ||
+        !is_string($proof['adSha256'] ?? null) || ($pinned['adSha256'] ?? null) !== $proof['adSha256'] ||
+        !is_int($since) || !is_int($opened) || !is_int($published) || $since < 1 || $since > $opened ||
+        ($proof['openedAt'] ?? null) !== $opened || $opened < 2 || $published < $opened || $published > $now ||
+        empty($config['tg_token']) || empty($config['tg_chat']) || empty($config['avito_id'])) return false;
+    $files = [data_dir().'/avito_src.xml'];
+    if ($requirePublic) $files[] = dirname(__DIR__).'/avito.xml';
+    foreach ($files as $file) {
+        if (!is_file($file) || is_link($file)) return false;
+        try { [, $ads] = publication_avito_index((string)file_get_contents($file)); }
+        catch (RuntimeException $error) { return false; }
+        if (!isset($ads[99041]) || !avito_first_99041_ad_matches($ads[99041],$pinned)) return false;
+    }
+    return true;
+}
+
+/** The first-feed lookup has validated and durably stored the previously unknown seller listing. */
+function sale_admission_waiting_avito_attach(PDO $db,array $config,array $map,array $state,string $listing,int $now): bool {
+    return stock_transaction($db,static function() use ($db,$config,$map,$state,$listing,$now): bool {
+        $row = sale_admission_get($db,'99041',true);
+        if (!$row || !sale_admission_waiting_avito($row)) return false;
+        if (isset($row['routes']['avito'])) return $row['routes']['avito']['listingId'] === $listing;
+        $proof = $row['proof']['pendingAvito'] ?? [];
+        $route = ['offerId'=>$listing,'listingId'=>$listing,'warehouse'=>'','scope'=>publication_stock_scope('avito',$config),
+            'price'=>541,'attemptedAt'=>$proof['openedAt'] ?? null,'positiveSettled'=>false,'zeroPending'=>$row['closing']];
+        $row['routes']['avito'] = $route;
+        if (($state[AVITO_FIRST_99041]['listing'] ?? null) !== $listing ||
+            !sale_admission_waiting_avito_feed($proof,$config,$map,$state,$now,false) ||
+            !sale_admission_shared_scope($row,'avito',$config) ||
+            !sale_admission_shared_binding_matches('99041','avito',$route,$map,sale_admission_binding())) return false;
+        if ($row['closing']) $row['nextAt'] = $now;
+        sale_admission_save($db,$row);
+        return true;
+    });
+}
+
+function sale_admission_shared_create(PDO $db,array $input,array $source,int $now): array {
+    $config = cfg();
+    $early = sale_admission_early_99041($input);
+    $adoptAvito = $early && ($input['adoptAvito'] ?? null) === true;
+    $waitAvito = sale_admission_waiting_avito($input);
+    if ($adoptAvito && $waitAvito) throw new DomainException('Укажите один способ подключения Авито 99041.');
+    $proof = sale_admission_shared_proof($config,$now,$early,$adoptAvito);
+    $id = $input['operationId'] ?? null;
+    $units = $input['unitIds'] ?? [];
+    if (($source['art'] ?? null) !== '99041' || ($input['maxQty'] ?? null) !== 1 ||
+        !is_string($id) || !preg_match('/^[A-Za-z0-9_-]{16,80}$/D',$id) || !is_array($units) || count($units) !== 1 ||
+        !is_string($units[0] ?? null) || !isset($source['units'][$units[0]]) || count($source['units']) !== 1) {
+        throw new DomainException('Совместный пилот рассчитан на подтверждённый экземпляр 99041.');
+    }
+    $prices = [];
+    $routes = [];
+    $map = jload('map');
+    $bindings = sale_admission_binding();
+    $state = jload('state');
+    $avitoProof = $adoptAvito ? ($proof['avitoHandoff'] ?? []) : null;
+    $pendingAvito = $waitAvito ? ($proof['pendingAvito'] ?? []) : null;
+    $ordersReady = $waitAvito ? empty($state[AVITO_FIRST_99041]['listing']) &&
+        !isset($state[AVITO_FIRST_99041]['closedAt']) &&
+        sale_admission_waiting_avito_feed($pendingAvito,$config,$map,$state,$now,true) :
+        ($early ? sale_admission_early_99041_orders_ready($config,$map,$now,$avitoProof,$state) :
+        sale_admission_shared_avito_orders_ready($config,$state,$proof['routes']['avito']['offerId'],$now));
+    if (!$ordersReady) {
+        throw new DomainException('Не подтверждены маршруты заказов и уведомления о конфликтах для 99041.');
+    }
+    $fields = array_fill_keys(['offerId','listingId','warehouse','scope','price'],true);
+    foreach (sale_admission_shared_channels($early,$adoptAvito) as $channel) {
+        $route = $proof['routes'][$channel];
+        $lastPoll = $state['last_poll'][$channel] ?? null;
+        if (!is_int($lastPoll) || $lastPoll < $now - SALE_ADMISSION_OBSERVATION_TTL || $lastPoll > $now ||
+            ($source['prices'][$channel] ?? null) !== $route['price'] ||
+            !sale_admission_shared_binding_matches('99041',$channel,$route,$map,$bindings)) {
+            throw new DomainException('Не подтверждены цена, привязка или свежий полный опрос одного из каналов.');
+        }
+        $prices[$channel] = $route['price'];
+        $routes[$channel] = array_intersect_key($route,$fields) + ['attemptedAt'=>null,'positiveSettled'=>false,'zeroPending'=>false];
+    }
+    if ($adoptAvito) {
+        if (($avitoProof['listingId'] ?? null) !== $routes['avito']['listingId'] ||
+            $units !== [AVITO_FIRST_99041_UNIT] ||
+            isset($state[AVITO_FIRST_99041]['closedAt']) ||
+            $avitoProof['observedZeroAt'] > $proof['observedAt'] ||
+            (string)($state[AVITO_FIRST_99041]['proof']['revision'] ?? '') !== (string)(warehouse_catalog_sync_revisions($db)[99041] ?? '')) {
+            throw new DomainException('Первый допуск Авито относится к другой единице или объявлению.');
+        }
+        // Orders may arrive from the already published offer before this worker runs.
+        $routes['avito']['attemptedAt'] = $avitoProof['openedAt'];
+    } elseif ($waitAvito) {
+        if ($units !== [AVITO_FIRST_99041_UNIT] || ($source['prices']['avito'] ?? null) !== 541 ||
+            (string)($state[AVITO_FIRST_99041]['proof']['revision'] ?? '') !== (string)(warehouse_catalog_sync_revisions($db)[99041] ?? '')) {
+            throw new DomainException('Первая публикация Авито ждёт подтверждённую единицу и цену 541 ₽.');
+        }
+    } else sale_admission_shared_feed_clear('99041',$routes['avito']['listingId'] ?? '',$map);
+    $fingerprintFields = ['shared-single-unit','99041',$source['reference'],$prices,$units];
+    if ($early) $fingerprintFields[] = 'ozon-market-early-99041';
+    if ($adoptAvito) $fingerprintFields[] = $avitoProof;
+    if ($waitAvito) $fingerprintFields[] = $pendingAvito;
+    $fingerprint = hash('sha256',json_encode($fingerprintFields,JSON_THROW_ON_ERROR));
+    $prior = sale_admission_get($db,$id);
+    if ($prior) {
+        if ($prior['fingerprint'] !== $fingerprint) throw new DomainException('Идентификатор уже использован для другого запроса.');
+        return $prior;
+    }
+    if (market_sales_paused($config)) throw new DomainException(MARKET_SALES_PAUSED_MESSAGE);
+    if (sale_admission_get($db,'99041',true) || !empty($state['pending_stocks']['99041']) || !empty($state['stock_dispatch']['99041'])) {
+        throw new DomainException('У 99041 есть действующий допуск или незавершённая отправка.');
+    }
+    sale_admission_check_inbox($db,'99041',$map,$routes['avito']['listingId'] ?? null,!$early);
+    $row = ['id'=>$id,'art'=>'99041','mode'=>'shared-single-unit','channel'=>'ozon','source'=>$source['reference'],'owner'=>'owner',
+        'proof'=>$proof,'route'=>sale_admission_route($config),'fingerprint'=>$fingerprint,'units'=>$source['units'],'maxQty'=>1,
+        'remaining'=>1,'spent'=>[],'status'=>'queued','closing'=>false,'reasons'=>[],'nextAt'=>$now,'attemptedAt'=>null,
+        'positiveSettled'=>false,'observed'=>['status'=>'unknown'],'routes'=>$routes];
+    if ($early) $row['profile'] = 'ozon-market-early-99041';
+    if ($adoptAvito) {
+        $row['adoptAvito'] = true;
+        $row['attemptedAt'] = $avitoProof['openedAt'];
+    }
+    if ($waitAvito) {
+        $row['waitAvito'] = true;
+        $row['attemptedAt'] = $pendingAvito['openedAt'];
+    }
+    if (!sale_admission_units($db,$row,true)) throw new DomainException('Складской экземпляр изменился.');
+    stock_enroll_article($db,'99041');
+    $row['revision'] = warehouse_catalog_sync_revisions($db)['99041'];
+    sale_admission_save($db,$row);
+    return $row;
+}
+
+function sale_admission_close_request(array $row, int $now, string $reason = ''): array {
+    if ($row['status'] === 'closed') return $row;
+    if (sale_admission_is_shared($row)) {
+        $row['observed'] = ['status'=>'unknown'];
+        foreach ($row['routes'] as &$route) {
+            if (empty($row['closing'])) {
+                unset($route['zeroAt']);
+                $route['zeroPending'] = true;
+            }
+        }
+        unset($route);
+    }
+    if (empty($row['closing'])) $row['closingSince'] = $now;
+    elseif (!isset($row['closingSince'])) $row['closingSince'] = $now;
+    return array_replace($row, ['status'=>'queued','closing'=>true,'nextAt'=>$now,
+        'reasons'=>$reason === '' ? ($row['reasons'] ?? []) : [$reason],
+        'closeCause'=>$row['closeCause'] ?? ($reason ?: null)]);
+}
+
+function sale_admission_order(PDO $db, array $line): ?array {
+    $row = sale_admission_get($db, $line['art'], true);
+    if (!$row) return null;
+    if (sale_admission_is_shared($row)) {
+        return $row['remaining'] === 1 && sale_admission_shared_order_in_window($row,$line) ? $row : [];
+    }
+    $created = strtotime($line['created']);
+    if ($row['channel'] !== $line['platform'] || $row['attemptedAt'] === null ||
+        $created === false || $created < $row['attemptedAt'] ||
+        (isset($row['zeroAt']) && $created > $row['zeroAt']) || $line['qty'] > $row['remaining']) return [];
+    return $row;
+}
+
+function sale_admission_shared_order_start(array $row,string $platform): ?int {
+    $route = $row['routes'][$platform] ?? [];
+    $attempted = $route['attemptedAt'] ?? null;
+    $firstAttempt = $route['firstAttemptAt'] ?? null;
+    if ($platform === 'ym' && sale_admission_waiting_avito($row) && is_int($firstAttempt) && $firstAttempt > 0) {
+        $attempted = is_int($attempted) ? min($attempted,$firstAttempt) : $firstAttempt;
+    }
+    return is_int($attempted) && $attempted > 0 ? $attempted : null;
+}
+
+function sale_admission_shared_order_in_window(array $row, array $line): bool {
+    $platform = $line['platform'];
+    $route = $row['routes'][$platform] ?? [];
+    $attempted = sale_admission_shared_order_start($row,$platform);
+    $created = strtotime($line['created']);
+    return sale_admission_is_shared($row) && $row['art'] === '99041' && $line['art'] === $row['art'] &&
+        $row['maxQty'] === 1 && $line['qty'] === 1 && in_array($platform,['ozon','ym','avito'],true) &&
+        is_int($attempted) && $created !== false && $created >= $attempted &&
+        (sale_admission_early_99041($row) &&
+            ($platform === 'ym' || ($platform === 'avito' && (sale_admission_waiting_avito($row) || ($row['adoptAvito'] ?? null) === true))) ||
+            !isset($route['zeroAt']) ||
+            (is_int($route['zeroAt']) && $created <= $route['zeroAt']));
+}
+
+function sale_admission_spend(PDO $db, array $row, array $unitIds): void {
+    if (sale_admission_is_shared($row) && ($row['art'] !== '99041' || $row['remaining'] !== 1 || $row['maxQty'] !== 1 ||
+        count($row['units']) !== 1 || count($unitIds) !== 1 || !isset($row['units'][$unitIds[0]]))) {
+        throw new DomainException('Единый складской лимит уже исчерпан или экземпляр изменился.');
+    }
+    foreach ($unitIds as $id) $row['spent'][$id] = true;
+    $row['remaining'] -= count($unitIds);
+    $row['positiveSettled'] = true;
+    $row['status'] = 'queued';
+    $row['nextAt'] = time();
+    if (!$row['remaining']) $row = sale_admission_close_request($row,time());
+    sale_admission_save($db, $row);
+}
+
+/** Run after order collection, using the existing lock, request budget and dispatch journal. */
+function sale_admission_cycle(PDO $db, array $config, array $map, array $polled, array &$state,
+                              array &$pending, float $deadline, int $now, array &$errors, array $avitoPositiveHold = []): void {
+    if (!sale_admission_has_table($db)) return;
+    $query = $db->prepare("SELECT data FROM sale_admissions WHERE status<>'closed' AND next_at<=?
+        ORDER BY CASE WHEN json_extract(data,'$.closing')=1 AND json_extract(data,'$.zeroAt') IS NULL THEN 0
+            WHEN json_extract(data,'$.closing')=0 AND json_extract(data,'$.proof.validUntil')<=?
+                AND (status<>'open' OR coalesce(json_extract(data,'$.profile'),'')<>'ozon-market-early-99041') THEN 0
+            WHEN json_extract(data,'$.closing')=1 THEN 1 ELSE 2 END, next_at,id LIMIT 2");
+    $query->bindValue(1,$now,PDO::PARAM_INT);
+    $query->bindValue(2,$now + SALE_ADMISSION_ZERO_RETRY,PDO::PARAM_INT);
+    $query->execute();
+    foreach ($query->fetchAll(PDO::FETCH_COLUMN) as $raw) {
+        $row = json_decode($raw, true, 48, JSON_THROW_ON_ERROR);
+        $continuing = sale_admission_live_99041($row) || sale_admission_waiting_avito_started($row);
+        $urgent = $row['closing'] || (!$continuing &&
+            ($row['proof']['validUntil'] ?? PHP_INT_MAX) <= $now + SALE_ADMISSION_ZERO_RETRY);
+        if (microtime(true) + ($urgent ? 25 : 43) >= $deadline) break;
+        $art = $row['art'];
+        $channel = $row['channel'];
+        if (!sale_admission_is_shared($row)) $pending[$art][$channel] = true;
+        try {
+            $bindingLock = sale_admission_binding_lock();
+            try {
+                $row = sale_admission_dispatch($db, $row, $config, $map, $polled, $state, $pending, $now, isset($avitoPositiveHold[$art]));
+            } finally { fclose($bindingLock); }
+        } catch (DomainException $e) {
+            $row = sale_admission_close_request($row, $now, $e->getMessage());
+        } catch (Throwable $e) {
+            // A transport failure may occur after the durable attempt was recorded.
+            $row = sale_admission_get($db, $row['id']);
+            $row['status'] = 'reconciling';
+            $row['reasons'] = ['Операция не подтверждена. Требуется чтение точного склада.'];
+        }
+        $row['nextAt'] = $now + ($row['status'] === 'open' && !sale_admission_live_99041($row) ? 900 : SALE_ADMISSION_ZERO_RETRY);
+        if (!$row['closing'] && !sale_admission_live_99041($row) && !sale_admission_waiting_avito_started($row) && isset($row['proof']['validUntil'])) {
+            $row['nextAt'] = min($row['nextAt'], $row['proof']['validUntil'] - SALE_ADMISSION_ZERO_RETRY);
+        }
+        if (sale_admission_is_shared($row)) {
+            $row = stock_transaction($db,static function() use ($db,$row): array {
+                $current = sale_admission_get($db,$row['id']);
+                if ($current['closing'] && !$row['closing']) return $current;
+                sale_admission_save($db,$row);
+                return $row;
+            });
+        } else {
+            sale_admission_save($db,$row);
+        }
+        if ($row['closing'] && $row['status'] !== 'closed' &&
+            (!isset($row['zeroAt']) || ($row['issue'] ?? '') === 'original_route_unavailable')) {
+            $alert = $row['issue'] ?? 'protective_zero_pending';
+            if (($state['sale_admission_alert'][$row['id']] ?? null) !== $alert &&
+                ($alert === 'original_route_unavailable' || $now - ($row['closingSince'] ?? $now) >= 600)) {
+                $errors[] = 'Допуск ' . $row['id'] . ' (' . $art . '): ' . implode(' ', $row['reasons']);
+                $state['sale_admission_alert'][$row['id']] = $alert;
+            }
+        }
+        if ($row['status'] === 'closed') unset($state['sale_admission_alert'][$row['id']]);
+        if (in_array($row['status'], ['open','closed'], true)) {
+            unset($pending[$art][$channel], $state['stock_dispatch'][$art][$channel]);
+            if (empty($pending[$art])) unset($pending[$art]);
+            if (empty($state['stock_dispatch'][$art])) unset($state['stock_dispatch'][$art]);
+        }
+    }
+}
+
+function sale_admission_dispatch(PDO $db, array $row, array $config, array $map, array $polled,
+                                 array &$state, array $pending, int $now, bool $avitoPositiveHold = false): array {
+    if (sale_admission_is_shared($row)) {
+        $sharedPolled = $avitoPositiveHold ? array_diff($polled,['avito']) : $polled;
+        return sale_admission_shared_dispatch($db,$row,$config,$map,$sharedPolled,$state,$now);
+    }
+    $art = $row['art'];
+    $channel = $row['channel'];
+    $row['observed'] = ['status'=>'unknown'];
+    try {
+        $binding = (string)(sale_admission_binding()[$art][publication_binding_field($channel)] ?? '');
+    } catch (DomainException $error) {
+        $binding = '';
+    }
+    $currentConfig = cfg();
+    if ($binding !== $row['listingId'] || !sale_admission_supports_scope($row, $currentConfig)
+        || !sale_admission_supports_scope($row, $config)) {
+        $row = sale_admission_close_request($row,$now,'Срочно: восстановите исходный склад и привязку для защитного нуля.');
+        $row['status'] = 'reconciling';
+        $row['issue'] = 'original_route_unavailable';
+        return $row;
+    }
+    if (($row['issue'] ?? '') === 'original_route_unavailable') unset($row['issue']);
+    if (!$row['closing'] && isset($row['route']) && (sale_admission_route($currentConfig) !== $row['route']
+        || sale_admission_route($config) !== $row['route'])) {
+        $row = sale_admission_close_request($row, $now, 'Изменился маршрут связанной площадки. Допуск отозван.');
+        sale_admission_save($db, $row);
+    }
+    $first = $row['attemptedAt'] === null;
+    if (!$row['closing']) {
+        try {
+            $proof = sale_admission_evidence($art, $channel, $now);
+            if ($proof['listingId'] !== $row['listingId'] || $proof['price'] !== $row['price'] ||
+                $proof['validUntil'] <= $now + SALE_ADMISSION_ZERO_RETRY) {
+                throw new DomainException('Подтверждение устарело или изменило цену/карточку допуска.');
+            }
+            sale_admission_validate_routes($row, $proof, $config, $map);
+            $row['proof'] = $proof;
+        } catch (Throwable $error) {
+            $reason = $error instanceof DomainException ? $error->getMessage() : 'Не удалось прочитать доказательства изоляции.';
+            $row = sale_admission_close_request($row, $now, $reason);
+            $row['issue'] = 'evidence_untrusted';
+            sale_admission_save($db,$row);
+        }
+    }
+    $closing = $row['closing'];
+    if (!$closing && $avitoPositiveHold) {
+        $row['reasons'] = ['Ожидает полного опроса заказов Авито перед повышением остатка.'];
+        return $row;
+    }
+    $orderPollComplete = !array_diff(['ozon','ym'], $polled) &&
+        !$db->query('SELECT 1 FROM order_inbox_gaps WHERE covered_at<until_at LIMIT 1')->fetchColumn();
+    if (!$closing && (!$orderPollComplete || ($first && ($state['last_poll'][$channel] ?? 0) !== $now))) {
+        $row['reasons'] = ['Ожидает полного опроса заказов этого цикла.'];
+        return $row;
+    }
+    if ($first && !$closing) {
+        sale_admission_check_inbox($db, $art, $map);
+        if (array_diff_key($pending[$art] ?? [], [$channel=>true]) ||
+            !empty($state['stock_dispatch'][$art][$channel]) ||
+            ($row['revision'] !== (warehouse_catalog_sync_revisions($db)[$art] ?? null)) ||
+            !sale_admission_units($db, $row, true)) throw new DomainException('Изменилась ревизия, состав единиц или очередь.');
+    }
+    $seen = publication_observed_stock($channel, $art, $config, true, true);
+    if (($seen['status'] ?? '') !== 'qty') {
+        $row['status'] = 'reconciling';
+        $row['reasons'] = ['Остаток точного склада пока неизвестен.'];
+        if ($closing && $now - ($row['closingSince'] ?? $now) >= 600) {
+            $row['issue'] = 'original_route_unavailable';
+            $row['reasons'] = ['Срочно: чтение исходного склада недоступно, защитный ноль не подтверждён.'];
+        }
+        return $row;
+    }
+    $row['observed'] = ['status'=>'qty','qty'=>$seen['qty'],'reserved'=>$seen['reserved'] ?? 0,
+        'scope'=>$row['scope'],'warehouse'=>$row['warehouse'],'at'=>$now,
+        'source'=>$channel === 'ozon' ? 'ozon-fbs' : 'market-stocks'];
+    if (!$first && $seen['qty'] > 0) $row['positiveSettled'] = true;
+    if ($closing && $seen['qty'] === 0) {
+        if ($first && empty($seen['reserved']) && $orderPollComplete) {
+            $row['status'] = 'closed';
+            $row['reasons'] = [];
+            return $row;
+        }
+        if (!$first && $row['positiveSettled']) {
+            $row['zeroAt'] ??= $now;
+            return sale_admission_drain($db,$row,$now,$orderPollComplete && empty($seen['reserved']),$map);
+        }
+        $row['status'] = 'reconciling';
+        $row['reasons'] = ['Виден ноль, но исход прежнего повышения неизвестен. Повторное открытие заблокировано.'];
+        return $row;
+    }
+    if ($closing) {
+        unset($row['zeroAt'],$row['drainPollAt'],$row['drainPolls']);
+        if ($first) {
+            $row['status'] = 'reconciling';
+            $row['reasons'] = ['Положительный остаток возник до отправки допуска. Требуется сверка источника.'];
+            return $row;
+        }
+    }
+    if (!$closing) {
+        $peer = $channel === 'ozon' ? 'ym' : 'ozon';
+        $observedPeer = publication_observed_stock($peer, $art, $config, true, true);
+        if (($observedPeer['status'] ?? '') !== 'qty' || $observedPeer['qty'] !== 0 || !empty($observedPeer['reserved']) ||
+            !empty($observedPeer['otherStock']) || !empty($seen['otherStock'])) {
+            return sale_admission_close_request($row, $now, 'Не подтверждён ноль и отсутствие резерва на соседней площадке.');
+        }
+    }
+    if (!$closing && !$first) {
+        [$scope, $params] = sale_admission_order_scope($art,$map);
+        $terminal = $db->prepare("SELECT 1 FROM order_inbox i WHERE $scope AND i.first_seen>=?
+            AND (i.reason<>'' OR (i.phase IN ('cancelled','returning','partial-return') AND NOT EXISTS
+                (SELECT 1 FROM docs WHERE collection='stockOrders' AND id=i.order_id AND json_array_length(data,'$.partIds')>0)))
+            LIMIT 1");
+        $terminal->execute([...$params, $row['attemptedAt']]);
+        if ($terminal->fetchColumn()) {
+            return sale_admission_close_request($row, $now, 'После отправки обнаружена строка заказа, требующая ручной сверки.');
+        }
+        if (count(sale_admission_units($db, $row, false)) < $row['remaining']) {
+            return sale_admission_close_request($row, $now, 'Изменился остаток проверенных единиц.');
+        }
+        if ($seen['qty'] === $row['remaining'] && empty($seen['reserved']) && $orderPollComplete) {
+            $row['status'] = 'open';
+            $row['reasons'] = [];
+        } else {
+            if ($seen['qty'] > $row['remaining']) return sale_admission_close_request($row, $now, 'Удалённый остаток выше оставшегося допуска.');
+            $row['status'] = 'reconciling';
+            $row['reasons'] = ['Нужна сверка остатка и свежих заказов. Повышение не повторяется.'];
+        }
+        return $row;
+    }
+    if (!$closing && ($seen['qty'] !== 0 || !empty($seen['reserved']))) {
+        throw new DomainException('Исходный удалённый ноль и отсутствие резерва не подтверждены.');
+    }
+    if (!$closing && $row['revision'] !== (warehouse_catalog_sync_revisions($db)[$art] ?? null)) {
+        throw new DomainException('Ревизия склада изменилась во время предпроверки.');
+    }
+    if ($closing && $channel === 'ozon' && !sale_admission_ozon_listing($row,$config)) {
+        $row['status'] = 'reconciling';
+        $row['issue'] = 'original_route_unavailable';
+        $row['reasons'] = ['Срочно: Ozon не подтвердил исходную карточку для защитного нуля.'];
+        return $row;
+    }
+    if (!$closing) {
+        sale_admission_check_live_listing($row,$config);
+        if ($row['proof']['validUntil'] <= time() + SALE_ADMISSION_ZERO_RETRY ||
+            sale_admission_evidence($art,$channel,time()) !== $row['proof']) {
+            throw new DomainException('Доказательства изменились во время предпроверки.');
+        }
+    }
+    $qty = $closing ? 0 : $row['remaining'];
+    $row['status'] = 'reconciling';
+    $row['observed'] = ['status'=>'unknown'];
+    $row['reasons'] = ['Ожидает чтения после отправки.'];
+    $row['attemptedAt'] ??= $closing ? null : $now;
+    sale_admission_save($db, $row);
+    $state['stock_dispatch'][$art][$channel] = ['offer'=>$art, 'scope'=>$row['scope'], 'qty'=>$qty,
+        'revision'=>$row['revision'], 'admission'=>$row['id']];
+    $state['pending_stocks'] = $pending;
+    jsave('state', $state);
+    $result = sale_admission_send($row, $qty, $config);
+    if (!$closing && ($result[$art] ?? '') === 'ok') $row['positiveSettled'] = true;
+    return $row;
+}
+
+
+/** All local marketplace writers pass here, including manual and legacy batches. */
+function sale_admission_reader(): ?PDO {
+    if (!defined('DOCROOT')) define('DOCROOT', dirname(__DIR__));
+    require_once DOCROOT . '/app/lib.php';
+    $path = data_root() . '/stock-data/stock.sqlite';
+    clearstatcache(true,$path);
+    if (!is_file($path)) return null;
+    static $reader;
+    return $reader ??= warehouse_catalog_reader();
+}
+
+function sale_admission_filter_writes(string $channel, array &$quantities, ?array $permit = null): array {
+    if (!$quantities) return [];
+    $reader = sale_admission_reader();
+    if (!$reader) throw new RuntimeException('Склад недоступен для проверки точечного допуска.');
+    $revisionBlocked=[];
+    if (warehouse_catalog_has_table($reader,'revision_channel_routes')) {
+        require_once __DIR__.'/revision-channels-worker.php';
+        $revisionBlocked=revision_channel_filter_writes($reader,$channel,$quantities);
+    }
+    $active = sale_admission_active_articles($reader);
+    if (!$active) return $revisionBlocked;
+    $byOffer = [];
+    if ($channel === 'avito') {
+        $map = jload('map');
+        $bindings = publication_bindings_cache();
+        foreach (array_keys($active) as $art) {
+            $grant = sale_admission_get($reader,(string)$art,true);
+            $pinned = $grant['routes']['avito']['listingId'] ?? '';
+            foreach ([$map[$art]['avito'] ?? '', $bindings[$art]['avito'] ?? '', $pinned] as $listing) {
+                if ($listing !== '') $byOffer[(string)$listing] = (string)$art;
+            }
+        }
+    }
+    $blocked = [];
+    foreach ($quantities as $offer => $qty) {
+        $art = $channel === 'avito' ? ($byOffer[(string)$offer] ?? '') : (string)$offer;
+        if (!isset($active[$art])) continue;
+        $row = $permit === null ? null : sale_admission_get($reader, $art, true);
+        if ($row !== null && $row['id'] === $permit['id'] && $row['status'] === 'reconciling') {
+            if (sale_admission_is_shared($row)) {
+                $route = $row['routes'][$channel] ?? [];
+                $config = cfg();
+                if (($route['offerId'] ?? null) === (string)$offer && ($permit['channel'] ?? null) === $channel &&
+                    ($permit['profile'] ?? null) === ($row['profile'] ?? null) &&
+                    sale_admission_shared_scope($row,$channel,$config)) {
+                    $zero = $qty === 0 && $row['closing'] && ($route['zeroPending'] ?? null) === true &&
+                        is_int($route['zeroAttemptedAt'] ?? null) && ($permit['zeroAttemptedAt'] ?? null) === $route['zeroAttemptedAt'];
+                    $positive = $qty === 1 && !$row['closing'] && $row['remaining'] === 1 &&
+                        ($config['shared_sale_admission_99041'] ?? null) === true && empty($config['dry']) && !empty($config['enabled']) &&
+                        ($route['positiveSettled'] ?? null) === false && is_int($route['attemptedAt'] ?? null) &&
+                        ($permit['attemptedAt'] ?? null) === $route['attemptedAt'] &&
+                        (sale_admission_waiting_avito_started($row) ?
+                            sale_admission_shared_runtime_proof($row,$config,time()) === $row['proof'] :
+                            ($row['proof']['validUntil'] ?? 0) > time() + SALE_ADMISSION_ZERO_RETRY);
+                    if ($zero || $positive) continue;
+                }
+            } elseif ($row['channel'] === $channel && ($row['closing'] ? 0 : $row['remaining']) === $qty &&
+                sale_admission_supports_scope($row,cfg())) continue;
+        }
+        $blocked[$offer] = 'Остатком управляет подтверждённый допуск.';
+        unset($quantities[$offer]);
+    }
+    return $revisionBlocked + $blocked;
+}
+
+function sale_admission_send(array $row, int $qty, array $config): array {
+    $quantities = [$row['art']=>$qty];
+    return $row['channel'] === 'ozon'
+        ? ozon_write_stock_quantities($quantities, $config, $row)
+        : publication_market_write($quantities, publication_market_scope($config), $row);
+}
+
+function sale_admission_shared_scope(array $row, string $channel, array $config): bool {
+    $route = $row['routes'][$channel] ?? [];
+    $listing = $route['listingId'] ?? '';
+    if ($row['art'] !== '99041' || $row['maxQty'] !== 1 || !is_string($listing) || !preg_match('/^[1-9][0-9]{0,31}$/D',$listing)) return false;
+    if (sale_admission_early_99041($row)) {
+        if ($channel === 'ozon' && ($listing !== '9900005' || ($config['ozon_wh'] ?? null) === null ||
+            (string)$config['ozon_wh'] !== '9900007')) return false;
+        if ($channel === 'ym') {
+            if ($listing !== '9900006' || publication_market_scope($config,true) === null) return false;
+            $config['ym_warehouse'] = '9900003';
+        }
+        if ($channel === 'avito' && !sale_admission_waiting_avito($row) && ($row['adoptAvito'] ?? null) !== true) return false;
+    }
+    if ($channel === 'avito') {
+        return !empty($config['avito_id']) && ($route['offerId'] ?? null) === $listing &&
+            ($route['scope'] ?? null) === publication_stock_scope('avito',$config);
+    }
+    return ($route['offerId'] ?? null) === $row['art'] && is_string($route['warehouse'] ?? null) &&
+        is_string($route['scope'] ?? null) &&
+        sale_admission_supports_scope(array_replace($route,['channel'=>$channel]),$config);
+}
+
+function sale_admission_shared_binding_matches(string $art,string $channel,array $entry,array $map,array $bindings): bool {
+    $seller = $entry['offerId'];
+    $part = $map[$art] ?? [];
+    $binding = $bindings[$art] ?? [];
+    if ($channel === 'avito') {
+        $owners = array_filter($map,static fn(array $candidate): bool => (string)($candidate['avito'] ?? '') === $seller);
+        return array_map('strval',array_keys($owners)) === [$art] && (string)($binding['avito'] ?? $seller) === $seller;
+    }
+    $listing = (string)($binding[publication_binding_field($channel)] ?? '');
+    return $listing === $entry['listingId'] && (string)($part['sale_ids'][$channel] ?? $listing) === $listing &&
+        (string)($part['offer_ids'][$channel] ?? $art) === $art && ($part['sale_hold'][$channel] ?? null) !== 'unknown';
+}
+
+function sale_admission_shared_feed_clear(string $art,string $listing,array $map): void {
+    $feedId = (string)($map[$art]['feed_id'] ?? $art);
+    foreach ([data_dir().'/avito_src.xml',dirname(__DIR__).'/avito.xml'] as $file) {
+        if (!is_file($file) || is_link($file)) throw new DomainException('Оба фида Авито должны быть подтверждены.');
+        [, $ads] = publication_avito_index((string)file_get_contents($file));
+        if (isset($ads[$art]) || isset($ads[$feedId]) || isset($ads[$listing])) {
+            throw new DomainException('Объявление Авито для пилота должно иметь самостоятельный маршрут остатков.');
+        }
+    }
+}
+
+function sale_admission_shared_read_error(string $stage,?int $http = null): array {
+    $diagnostic = ['stage'=>$stage];
+    if ($http !== null) $diagnostic['http'] = $http;
+    return ['status'=>'unreadable','diagnostic'=>$diagnostic,
+        'temporary'=>$http === 0 || $http === 408 || $http === 429 || ($http >= 500 && $http <= 599)];
+}
+
+function sale_admission_waiting_avito_cold_preflight(array $row): bool {
+    foreach (['ym','ozon'] as $channel) {
+        $route = $row['routes'][$channel] ?? [];
+        if (!$route || isset($route['attemptedAt']) || isset($route['positiveAckAt']) || !empty($route['positiveSettled'])) return false;
+    }
+    return sale_admission_waiting_avito($row) && !$row['closing'] && $row['remaining'] === 1;
+}
+
+/** Before either peer has an attempt, distinguish a missing API response from changed inventory. */
+function sale_admission_cold_preflight_stock(string $channel,string $art,array $config): array {
+    if ($channel === 'ozon') {
+        $stage = 'ozon-stock';
+        [$code,$reply] = ozon('/v2/product/info/stocks-by-warehouse/fbs',['offer_id'=>[$art],'limit'=>1000],$config,false,6);
+        if (publication_stock_scope('ozon',cfg()) !== publication_stock_scope('ozon',$config)) {
+            return sale_admission_shared_read_error('ozon-stock-scope');
+        }
+        if ($code !== 200 || ($reply['has_next'] ?? null) !== false || !is_array($reply['products'] ?? null)) {
+            return sale_admission_shared_read_error($stage,$code);
+        }
+        $rows = [];
+        $foreign = false;
+        foreach ($reply['products'] as $item) {
+            if (($item['offer_id'] ?? null) === $art && (string)($item['warehouse_id'] ?? '') === (string)$config['ozon_wh']) {
+                $rows[] = $item;
+            } elseif (($item['offer_id'] ?? null) !== $art ||
+                !preg_match('/^[0-9]+$/D',(string)($item['warehouse_id'] ?? '')) ||
+                ($item['free_stock'] ?? null) !== 0 || ($item['reserved'] ?? null) !== 0) $foreign = true;
+        }
+        $qty = $rows[0]['free_stock'] ?? null;
+        $reserved = $rows[0]['reserved'] ?? null;
+        if (count($rows) !== 1 || !is_int($qty) || $qty < 0 || !is_int($reserved) || $reserved < 0) {
+            return sale_admission_shared_read_error($stage,200);
+        }
+        return ['status'=>'qty','qty'=>$qty,'reserved'=>$reserved,'otherStock'=>$foreign];
+    }
+    $stage = 'ym-stock';
+    $scope = publication_market_scope($config,true);
+    if ($scope === null) return sale_admission_shared_read_error('ym-stock-scope');
+    [$code,$reply] = http('POST',"https://api-partner-market-yandex-ru.invalid/v3/businesses/{$scope['business']}/offers/stocks",
+        ['Api-Key: '.$scope['key']],['partnerWarehouseId'=>$scope['warehouse'],'offerIds'=>[$art]],false,6);
+    $result = $reply['result'] ?? [];
+    $offers = $result['offers'] ?? null;
+    if ($code !== 200 || ($reply['status'] ?? '') !== 'OK' || (string)($result['partnerWarehouseId'] ?? '') !== (string)$scope['warehouse'] ||
+        publication_market_scope(cfg(),true) !== $scope || !empty($result['paging']['nextPageToken']) ||
+        !is_array($offers) || !array_is_list($offers) || count($offers) !== 1 ||
+        ($offers[0]['offerId'] ?? null) !== $art || !is_array($offers[0]['stocks'] ?? null)) {
+        return sale_admission_shared_read_error($stage,$code);
+    }
+    $counts = [];
+    foreach ($offers[0]['stocks'] as $stock) {
+        $type = $stock['type'] ?? '';
+        if (!in_array($type,['FIT','FREEZE','AVAILABLE'],true)) continue;
+        $count = $stock['count'] ?? null;
+        if (isset($counts[$type]) || !is_int($count) || $count < 0) return sale_admission_shared_read_error($stage,200);
+        $counts[$type] = $count;
+    }
+    if (!isset($counts['FIT'],$counts['FREEZE']) || $counts['FREEZE'] > $counts['FIT'] ||
+        (isset($counts['AVAILABLE']) && $counts['AVAILABLE'] !== $counts['FIT'] - $counts['FREEZE'])) {
+        return sale_admission_shared_read_error($stage,200);
+    }
+    if ($counts['FIT'] === 0) return ['status'=>'qty','qty'=>0,'reserved'=>0];
+    return sale_admission_shared_read_error($stage,200) +
+        ['reserved'=>$counts['FREEZE'],'possibleExactStock'=>$counts['FIT'] > $counts['FREEZE']];
+}
+
+function sale_admission_shared_dispatch(PDO $db,array $row,array $config,array $map,array $polled,array $state,int $now): array {
+    $art = $row['art'];
+    $early = sale_admission_early_99041($row);
+    $adoptAvito = $early && ($row['adoptAvito'] ?? null) === true;
+    $channels = sale_admission_shared_channels($early,$adoptAvito);
+    if (sale_admission_waiting_avito($row) && isset($row['routes']['avito'])) $channels[] = 'avito';
+    if ($art !== '99041' || $row['maxQty'] !== 1 || count($row['units']) !== 1 ||
+        array_diff($channels,array_keys($row['routes'])) || count($row['routes']) !== count($channels)) {
+        throw new DomainException('Совместный допуск требует одну проверенную единицу и точные маршруты.');
+    }
+    $observe = static function (string $channel,array $entry,bool $opening = false,bool $coldPreflight = false) use ($row,$config,$map,$art,$early): array {
+        $current = cfg();
+        if (!sale_admission_shared_scope($row,$channel,$config) || !sale_admission_shared_scope($row,$channel,$current)) {
+            return sale_admission_shared_read_error($channel.'-scope');
+        }
+        $sku = $entry['offerId'];
+        if (!sale_admission_shared_binding_matches($art,$channel,$entry,$map,sale_admission_binding())) {
+            return sale_admission_shared_read_error($channel.'-binding');
+        }
+        if ($channel !== 'avito') {
+            if ($channel === 'ozon') {
+                $catalogHttp = null;
+                $live = sale_admission_ozon_listing($entry + ['art'=>$art],$current,$catalogHttp);
+                if (!$live) return sale_admission_shared_read_error('ozon-catalog',$catalogHttp);
+                if ($opening && (($live['is_archived'] ?? null) !== false ||
+                    ($live['statuses']['moderate_status'] ?? null) !== 'approved' ||
+                    ($live['statuses']['status'] ?? null) !== 'price_sent' || ($live['currency_code'] ?? null) !== 'RUB' ||
+                    !preg_match('/^[0-9]+(?:[.]0{1,4})?$/D',(string)($live['price'] ?? '')) ||
+                    (int)$live['price'] !== $entry['price'])) return sale_admission_shared_read_error('ozon-card-or-price');
+            }
+            if ($channel === 'ym') {
+                [$code,$reply] = ym('POST','/v2/businesses/'.(int)$current['ym_business'].'/offer-mappings',['offerIds'=>[$art]],$current,6);
+                $items = $reply['result']['offerMappings'] ?? [];
+                $item = $items[0] ?? [];
+                $ids = array_filter([$item['mapping']['marketSku'] ?? null,$item['offer']['marketSku'] ?? null],
+                    static fn(mixed $id): bool => $id !== null);
+                if ($code !== 200 || ($reply['status'] ?? '') !== 'OK' || !is_array($items) || count($items) !== 1 ||
+                    !empty($reply['result']['paging']['nextPageToken']) || ($item['offer']['offerId'] ?? null) !== $art || !$ids) {
+                    return sale_admission_shared_read_error('ym-mapping',$code);
+                }
+                foreach ($ids as $id) {
+                    if ((!is_string($id) && !is_int($id)) || (string)$id !== $entry['listingId']) {
+                        return sale_admission_shared_read_error('ym-mapping-id',200);
+                    }
+                }
+                if ($opening && (($item['offer']['archived'] ?? false) !== false ||
+                    !in_array($item['offer']['cardStatus'] ?? null,['HAS_CARD_CAN_UPDATE','HAS_CARD_CAN_NOT_UPDATE'],true))) {
+                    return sale_admission_shared_read_error('ym-card',200);
+                }
+                if ($opening && $early) {
+                    [$priceCode,$prices] = ym('POST','/v2/campaigns/9900002/offer-prices',['offerIds'=>[$art]],$current,6);
+                    $offers = $prices['result']['offers'] ?? [];
+                    $price = $offers[0]['price'] ?? [];
+                    if ($priceCode !== 200 || ($prices['status'] ?? '') !== 'OK' || !is_array($offers) || count($offers) !== 1 ||
+                        !empty($prices['result']['paging']['nextPageToken']) || ($offers[0]['offerId'] ?? null) !== $art ||
+                        ($price['currencyId'] ?? null) !== 'RUR' ||
+                        !preg_match('/^[0-9]+(?:[.]0{1,4})?$/D',(string)($price['value'] ?? '')) ||
+                        (int)$price['value'] !== 1701) return sale_admission_shared_read_error('ym-price',$priceCode);
+                }
+            }
+        }
+        if ($coldPreflight && in_array($channel,['ym','ozon'],true)) return sale_admission_cold_preflight_stock($channel,$sku,$current);
+        $observed = $channel === 'ym'
+            ? publication_market_observed_stock($sku,$current,true,true,true,$early)
+            : publication_observed_stock($channel,$sku,$current,true,true);
+        return ($observed['status'] ?? null) === 'unreadable' ? $observed + ['diagnostic'=>['stage'=>$channel.'-stock']] : $observed;
+    };
+    $send = static function (string $channel,array $entry,int $qty) use ($row,$config,$early): bool {
+        $sku = $entry['offerId'];
+        $permit = ['id'=>$row['id'],'channel'=>$channel] + array_intersect_key($entry,['zeroAttemptedAt'=>true,'attemptedAt'=>true]);
+        if ($early) $permit['profile'] = $row['profile'];
+        $result = match ($channel) {
+            'ozon' => ozon_write_stock_quantities([$sku=>$qty],$config,$permit),
+            'ym' => publication_market_write([$sku=>$qty],publication_market_scope($config,$early),$permit),
+            'avito' => avito_write_stock_quantities([$sku=>$qty],$permit),
+        };
+        return ($result[$sku] ?? null) === 'ok';
+    };
+    if (!$row['closing']) $row = sale_admission_shared_open($db,$row,$config,$map,$polled,$state,$now,$observe,$send);
+    if (!$row['closing']) return $row;
+    return sale_admission_shared_zeros($db,$row,$now,$observe,static fn(string $channel,array $entry): bool => $send($channel,$entry,0),market_sales_paused($config));
+}
+
+function sale_admission_shared_open(PDO $db,array $row,array $config,array $map,array $polled,array $state,int $now,
+                                    callable $observe,callable $send): array {
+    $failureDiagnostic = [];
+    try {
+        $early = sale_admission_early_99041($row);
+        $adoptAvito = $early && ($row['adoptAvito'] ?? null) === true;
+        $waitAvito = sale_admission_waiting_avito($row);
+        $channels = sale_admission_shared_channels($early,$adoptAvito);
+        $currentConfig = cfg();
+        $proof = sale_admission_shared_runtime_proof($row,$currentConfig,$now);
+        $avitoProof = $adoptAvito ? ($row['proof']['avitoHandoff'] ?? []) : null;
+        $ordersReady = $waitAvito ? ($proof['pendingAvito'] ?? null) === ($row['proof']['pendingAvito'] ?? []) &&
+            sale_admission_waiting_avito_feed($proof['pendingAvito'],$currentConfig,$map,$state,$now,true) &&
+            in_array(isset($row['routes']['avito']) ? 'avito' : 'avito-first-unbound',$polled,true) :
+            ($early ? sale_admission_early_99041_orders_ready($currentConfig,$map,$now,$avitoProof,$state) :
+            sale_admission_shared_avito_orders_ready($config,$state,$row['routes']['avito']['offerId'],$now) &&
+            sale_admission_shared_avito_orders_ready($currentConfig,$state,$row['routes']['avito']['offerId'],$now));
+        if (($early && (($currentConfig['shared_sale_admission_99041'] ?? null) !== true ||
+                empty($currentConfig['enabled']) || !empty($currentConfig['dry']))) ||
+            ($adoptAvito && ($proof['avitoHandoff'] ?? null) !== $avitoProof) ||
+            $row['route'] !== sale_admission_route($config) || $row['route'] !== sale_admission_route($currentConfig) ||
+            !$ordersReady || array_diff($channels,$polled) || $row['remaining'] !== 1 || !sale_admission_units($db,$row,true) ||
+            $row['revision'] !== (warehouse_catalog_sync_revisions($db)['99041'] ?? null)) {
+            throw new DomainException('Свежий опрос, исходный маршрут или складская единица не подтверждены.');
+        }
+        sale_admission_check_inbox($db,'99041',$map,$row['routes']['avito']['listingId'] ?? null,!$early);
+        if (!$adoptAvito && !$waitAvito) sale_admission_shared_feed_clear('99041',$row['routes']['avito']['listingId'] ?? '',$map);
+        $coldPreflight = sale_admission_waiting_avito_cold_preflight($row);
+        $transientReads = [];
+        foreach ($channels as $channel) {
+            $route = $row['routes'][$channel];
+            $existing = $adoptAvito && $channel === 'avito';
+            $acknowledged = $early && is_int($route['positiveAckAt'] ?? null);
+            $fields = array_fill_keys(['offerId','listingId','warehouse','scope','price'],true);
+            if (array_intersect_key($proof['routes'][$channel],$fields) != array_intersect_key($route,$fields) ||
+                ($state['last_poll'][$channel] ?? null) !== $now ||
+                (!$existing && !$acknowledged && isset($route['attemptedAt']) && !$route['positiveSettled'])) {
+                throw new DomainException('Маршрут изменился или есть неподтверждённая попытка повышения.');
+            }
+            $seen = $observe($channel,$route,true,$coldPreflight);
+            if ($coldPreflight && ($seen['status'] ?? null) === 'unreadable' && ($seen['temporary'] ?? null) === true &&
+                empty($seen['reserved']) && empty($seen['otherStock']) && empty($seen['possibleExactStock'])) {
+                $transientReads[$channel] = $seen['diagnostic'];
+                continue;
+            }
+            if ($acknowledged && !$route['positiveSettled'] && !sale_admission_shared_waiting_readback($route,$seen,$now)) {
+                $row = sale_admission_shared_positive_step($db,$row['id'],$channel,$now,$seen);
+                if ($row['closing']) return $row;
+                continue;
+            }
+            if ($acknowledged && !$route['positiveSettled']) {
+                $row['reasons'] = ['Площадка приняла изменение. Ожидается чтение точного остатка.'];
+                return $row;
+            }
+            if (($seen['status'] ?? null) !== 'qty' || ($seen['qty'] ?? null) !== (int)($existing || $route['positiveSettled']) ||
+                !empty($seen['reserved']) || !empty($seen['otherStock'])) {
+                if (isset($seen['diagnostic']) && $waitAvito) $failureDiagnostic[$channel] = $seen['diagnostic'];
+                throw new DomainException('Точный остаток, отсутствие резерва и доступности на другом складе не подтверждены.');
+            }
+            if ($existing && !$route['positiveSettled']) $row = sale_admission_shared_positive_step($db,$row['id'],$channel,$now,$seen);
+        }
+        if ($transientReads) {
+            $failures = $row['preflightRetry']['count'] ?? 0;
+            if ($failures >= SALE_ADMISSION_PREFLIGHT_RETRIES) throw new DomainException('Исчерпано ожидание свежего чтения площадок.');
+            $row['preflightRetry'] = ['count'=>$failures+1,'at'=>$now,'routes'=>$transientReads];
+            $row['reasons'] = ['Площадка временно не ответила. До следующей сверки остатки не меняются.'];
+            return $row;
+        }
+        $row = stock_transaction($db,static function() use ($db,$row,$proof): array {
+            $current = sale_admission_get($db,$row['id']);
+            if ($current['closing'] || $current['remaining'] !== 1) return $current;
+            $current['proof'] = $proof;
+            unset($current['preflightRetry']);
+            sale_admission_save($db,$current);
+            return $current;
+        });
+        foreach ($channels as $channel) {
+            $row = sale_admission_get($db,$row['id']);
+            if ($row['closing'] || $row['remaining'] !== 1) return $row;
+            if ($row['routes'][$channel]['positiveSettled']) continue;
+            $row = sale_admission_shared_positive_step($db,$row['id'],$channel,$now,null);
+            if ($row['closing']) return $row;
+            if (!$send($channel,$row['routes'][$channel],1)) throw new DomainException('Отправка повышения не подтверждена.');
+            if ($early) {
+                $row = sale_admission_shared_positive_ack($db,$row['id'],$channel,$now);
+                if ($row['closing']) return $row;
+            }
+            $seen = $observe($channel,$row['routes'][$channel],true);
+            if ($early && sale_admission_shared_waiting_readback($row['routes'][$channel],$seen,$now)) {
+                $row['reasons'] = ['Площадка приняла изменение. Ожидается чтение точного остатка.'];
+                return $row;
+            }
+            $row = sale_admission_shared_positive_step($db,$row['id'],$channel,$now,$seen);
+            if ($row['closing']) return $row;
+        }
+        if ($early) {
+            // An import of Ozon stock may arrive after the initial Market readback.
+            $seen = $observe('ym',$row['routes']['ym'],true);
+            $row = sale_admission_shared_positive_step($db,$row['id'],'ym',$now,$seen);
+            if ($row['closing']) return $row;
+        }
+        return stock_transaction($db,static function() use ($db,$row,$now): array {
+            $current = sale_admission_get($db,$row['id']);
+            if ($current['closing'] || $current['remaining'] !== 1) return $current;
+            $current['status'] = 'open';
+            $current['reasons'] = [];
+            $current['observed'] = ['status'=>'qty','qty'=>1,'at'=>$now];
+            sale_admission_save($db,$current);
+            return $current;
+        });
+    } catch (Throwable $error) {
+        $row = sale_admission_get($db,$row['id']);
+        $reason = $error instanceof DomainException ? $error->getMessage() : 'Исход положительной отправки неизвестен.';
+        $attempted = array_filter($row['routes'],static fn(array $route): bool => isset($route['attemptedAt']));
+        if (!$row['closing'] && !$attempted && !sale_admission_waiting_avito($row)) {
+            $row['reasons'] = [$reason];
+            return $row;
+        }
+        return stock_transaction($db,static function() use ($db,$row,$now,$reason,$failureDiagnostic): array {
+            $current = sale_admission_get($db,$row['id']);
+            foreach ($failureDiagnostic as $channel=>$detail) $current['routes'][$channel]['openingDiagnostic'] = $detail;
+            $current = sale_admission_close_request($current,$now,$reason);
+            sale_admission_save($db,$current);
+            return $current;
+        });
+    }
+}
+
+function sale_admission_shared_positive_ack(PDO $db,string $id,string $channel,int $now): array {
+    return stock_transaction($db,static function() use ($db,$id,$channel,$now): array {
+        $row = sale_admission_get($db,$id);
+        if ($row['closing'] || $row['remaining'] !== 1) return $row;
+        if (($row['routes'][$channel]['attemptedAt'] ?? null) !== $now ||
+            isset($row['routes'][$channel]['positiveAckAt'])) throw new DomainException('Исход повышения изменился.');
+        $row['routes'][$channel]['positiveAckAt'] = $now;
+        sale_admission_save($db,$row);
+        return $row;
+    });
+}
+
+function sale_admission_shared_waiting_readback(array $route,array $observed,int $now): bool {
+    return is_int($route['positiveAckAt'] ?? null) && $now < $route['positiveAckAt'] + 2 * SALE_ADMISSION_ZERO_RETRY &&
+        empty($observed['otherStock']) && empty($observed['reserved']) &&
+        (($observed['status'] === 'qty' && ($observed['qty'] ?? null) === 0) || !empty($observed['possibleExactStock']));
+}
+
+function sale_admission_shared_positive_step(PDO $db,string $id,string $channel,int $now,?array $observed): array {
+    return stock_transaction($db,static function() use ($db,$id,$channel,$now,$observed): array {
+        $row = sale_admission_get($db,$id);
+        if ($row['closing'] || $row['remaining'] !== 1) return $row;
+        if ($observed === null) {
+            $currentConfig = cfg();
+            $early = sale_admission_early_99041($row);
+            $adoptAvito = $early && ($row['adoptAvito'] ?? null) === true;
+            $avitoProof = $adoptAvito ? ($row['proof']['avitoHandoff'] ?? []) : null;
+            $ordersReady = sale_admission_waiting_avito($row) ?
+                sale_admission_waiting_avito_feed($row['proof']['pendingAvito'], $currentConfig, jload('map'),jload('state'),$now,true) :
+                ($early ? sale_admission_early_99041_orders_ready($currentConfig,jload('map'),$now,$avitoProof) :
+                sale_admission_shared_avito_orders_ready($currentConfig,jload('state'),$row['routes']['avito']['offerId'],$now));
+            if (isset($row['routes'][$channel]['attemptedAt']) || !sale_admission_units($db,$row,true) ||
+                (sale_admission_waiting_avito($row) && ($row['route'] !== sale_admission_route($currentConfig) ||
+                    ($row['revision'] ?? null) !== (warehouse_catalog_sync_revisions($db)['99041'] ?? null))) ||
+                $row['proof'] !== sale_admission_shared_runtime_proof($row,$currentConfig,time()) || !$ordersReady) {
+                throw new DomainException('Положительный остаток нельзя отправить повторно или после изменения экземпляра.');
+            }
+            $row['attemptedAt'] ??= $now;
+            $row['routes'][$channel]['attemptedAt'] = $now;
+            $row['status'] = 'reconciling';
+        } else {
+            if (($observed['status'] ?? null) !== 'qty' || ($observed['qty'] ?? null) !== 1 ||
+                !empty($observed['reserved']) || !empty($observed['otherStock'])) {
+                throw new DomainException('Чтение после повышения не подтвердило одну доступную единицу.');
+            }
+            $row['routes'][$channel]['positiveSettled'] = true;
+            $row['routes'][$channel]['observed'] = ['status'=>'qty','qty'=>1,'at'=>$now];
+        }
+        sale_admission_save($db,$row);
+        return $row;
+    });
+}
+
+function sale_admission_shared_zeros(PDO $db,array $row,int $now,callable $observe,callable $send,bool $marketPaused=false): array {
+    if (!sale_admission_is_shared($row) || !$row['closing']) throw new DomainException('Защитный ноль требует отозванного общего допуска.');
+    $row['status'] = 'reconciling';
+    foreach (['ozon','ym','avito'] as $channel) {
+        $route = $row['routes'][$channel] ?? [];
+        $watchImport = sale_admission_early_99041($row) &&
+            ($channel === 'ym' || ($channel === 'avito' &&
+                (sale_admission_waiting_avito($row) || ($row['adoptAvito'] ?? null) === true)));
+        if (!$route || (($route['zeroPending'] ?? null) !== true && !$watchImport)) continue;
+        if ($watchImport) $route['zeroPending'] = true;
+        try {
+            $observed = $observe($channel,$route);
+            $qty = $observed['qty'] ?? null;
+            $reserved = $observed['reserved'] ?? 0;
+            $otherStock = !empty($observed['otherStock']);
+            $mustSuppressPending = ($qty === 0 && isset($route['positiveAckAt']) && empty($route['positiveSettled']) &&
+                !isset($route['zeroAttemptedAt'])) || !empty($observed['possibleExactStock']);
+            if ($channel==='ym' && $marketPaused && ($mustSuppressPending || is_int($qty) && $qty>0)) {
+                // Keep the observed discrepancy for the owner. This shop's Market route is read-only.
+                unset($route['zeroAt']);
+                $route['observed']=$observed+['at'=>$now];
+                $route['issue']='market_sales_paused';
+            } elseif ($mustSuppressPending) {
+                unset($route['zeroAt']);
+                $route['zeroAttemptedAt'] = $now;
+                $route['issue'] = 'zero_unconfirmed';
+                $row['routes'][$channel] = $route;
+                sale_admission_save($db,$row);
+                if ($send($channel,$route)) $route['issue'] = 'zero_read_pending';
+            } elseif (($observed['status'] ?? null) !== 'qty' || !is_int($qty) || $qty < 0 || !is_int($reserved) || $reserved < 0) {
+                $route['observed'] = ['status'=>'unknown'] +
+                    (sale_admission_waiting_avito($row) ? array_intersect_key($observed,['diagnostic'=>true]) : []);
+                $route['issue'] = 'original_route_unavailable';
+            } else {
+                $route['observed'] = ['status'=>'qty','qty'=>$qty,'reserved'=>$reserved,'at'=>$now] +
+                    array_intersect_key($observed,['basis'=>true,'otherStock'=>true]);
+                if ($qty === 0) {
+                    $issue = match (true) {
+                        $otherStock => 'other_stock_unresolved',
+                        $reserved > 0 => 'reserve_not_cleared',
+                        isset($route['attemptedAt']) && empty($route['positiveSettled']) => 'positive_result_unknown',
+                        default => null,
+                    };
+                    $route['zeroPending'] = $issue !== null;
+                    if ($route['zeroPending']) {
+                        unset($route['zeroAt']);
+                        $route['issue'] = $issue;
+                    } else {
+                        $route['zeroAt'] ??= $now;
+                        unset($route['issue']);
+                    }
+                } else {
+                    unset($route['zeroAt']);
+                    $route['zeroAttemptedAt'] = $now;
+                    $route['issue'] = 'zero_unconfirmed';
+                    $row['routes'][$channel] = $route;
+                    sale_admission_save($db,$row);
+                    if ($send($channel,$route)) $route['issue'] = 'zero_read_pending';
+                }
+            }
+        } catch (Throwable $error) {
+            $route['observed'] = ['status'=>'unknown'];
+            $route['issue'] = 'zero_unconfirmed';
+        }
+        $row['routes'][$channel] = $route;
+        sale_admission_save($db,$row);
+    }
+    $pending = array_filter($row['routes'],static fn(array $entry): bool => $entry['zeroPending'] ?? true);
+    if (sale_admission_waiting_avito($row) && !isset($row['routes']['avito'])) $pending['avito'] = ['issue'=>'listing_id_pending'];
+    if ($pending) {
+        unset($row['zeroAt']);
+        $row['issue'] = in_array('original_route_unavailable',array_column($pending,'issue'),true)
+            ? 'original_route_unavailable' : 'protective_zero_pending';
+        $row['reasons'] = ['Ожидаются защитные нули: '.implode(', ',array_keys($pending)).'.'];
+    } else {
+        $row['zeroAt'] = max(array_column($row['routes'],'zeroAt'));
+        unset($row['issue']);
+        $row['observed'] = ['status'=>'qty','qty'=>0,'at'=>$row['zeroAt']];
+        $row['reasons'] = ['Нули подтверждены. До отдельной сверки поздних заказов повторное открытие заблокировано.'];
+    }
+    return $row;
+}
+
+
+/** Never infer the end of responsibility for older orders from a stock response alone. */
+function sale_admission_review_inbox(PDO $db,array $plan,string $platform,array $order): array {
+    if (!$plan['changed'] || !sale_admission_has_table($db)) return $plan;
+    $created = strtotime((string)($order['created'] ?? ''));
+    foreach ($plan['changed'] as $key => $line) {
+        $art = $line['offer'];
+        if ($art === '') continue;
+        $grant = sale_admission_get($db,$art,true);
+        $terminal = order_inbox_terminal($line['phase']);
+        $shared = $grant && sale_admission_is_shared($grant);
+        $attempt = $shared ? sale_admission_shared_order_start($grant,$platform) : ($grant['attemptedAt'] ?? null);
+        $hasRoute = $shared ? isset($grant['routes'][$platform]) : ($grant['channel'] ?? null) === $platform;
+        if ($hasRoute && $attempt !== null && $terminal) {
+            $native = warehouse_catalog_document($db,'stockOrders',$line['order_id']);
+            if (empty($native['partIds'])) $plan['changed'][$key]['reason'] = 'admission_order_review';
+        } elseif ($created !== false && ($attempt === null || $created < $attempt)) {
+            $archived = $db->prepare("SELECT 1 FROM sale_admissions WHERE art=? AND channel=? AND status='closed'
+                AND json_extract(data,'$.attemptedAt')<=CAST(? AS INTEGER) AND json_extract(data,'$.zeroAt')>=CAST(? AS INTEGER) LIMIT 1");
+            $archived->execute([$art,$platform,$created,$created]);
+            if ($archived->fetchColumn() && !warehouse_catalog_document($db,'stockOrders',$line['order_id'])) {
+                $plan['changed'][$key]['reason'] = 'admission_order_review';
+                $plan['existingOnly'] = $terminal ? true : $plan['existingOnly'] + [$art=>true];
+            }
+        }
+    }
+    return $plan;
+}
+
+function sale_admission_drain(PDO $db,array $row,int $now,bool $complete,array $map): array {
+    $row['status'] = 'reconciling';
+    $row['reasons'] = ['Ноль подтверждён. Сохраняется ответственность за поздние заказы исходного склада.'];
+    $zeroAt = $row['zeroAt'];
+    if (!$complete || $now <= $zeroAt) return $row;
+    if (($row['drainPollAt'] ?? 0) < $now) {
+        $row['drainPollAt'] = $now;
+        $row['drainPolls'] = ($row['drainPolls'] ?? 0) + 1;
+    }
+    if ($now - $zeroAt < SALE_ADMISSION_DRAIN_MIN || $row['drainPolls'] < 2) return $row;
+    try {
+        $check = sale_admission_registry()['_settlements'][$row['id']] ?? [];
+    } catch (DomainException $error) { return $row; }
+    if (!is_array($check) || ($check['issuer'] ?? null) !== 'stock-owner' ||
+        ($check['offerId'] ?? null) !== $row['art'] || ($check['scope'] ?? null) !== $row['scope'] ||
+        ($check['zeroAt'] ?? null) !== $zeroAt || !is_int($check['coveredThrough'] ?? null) ||
+        $check['coveredThrough'] < $zeroAt + SALE_ADMISSION_DRAIN_MIN || $check['coveredThrough'] > $now ||
+        !is_string($check['reference'] ?? null) || $check['reference'] === '') return $row;
+    [$scope, $params] = sale_admission_order_scope($row['art'],$map);
+    $review = $db->prepare("SELECT 1 FROM order_inbox i WHERE $scope AND i.first_seen>=?
+        AND (i.reason<>'' OR NOT EXISTS (SELECT 1 FROM docs WHERE collection='stockOrders'
+            AND id=i.order_id AND json_array_length(data,'$.partIds')>0)) LIMIT 1");
+    $review->execute([...$params,$row['attemptedAt']]);
+    if ($review->fetchColumn()) {
+        $row['reasons'] = ['Ноль подтверждён. Есть заказ, требующий ручной сверки.'];
+        return $row;
+    }
+    $row['status'] = 'closed';
+    $row['reasons'] = [];
+    unset($row['issue']);
+    return $row;
+}
+
+function sale_admission_ozon_listing(array $row,array $config,?int &$http = null): array {
+    $art = $row['art'];
+    [$code,$reply] = ozon('/v3/product/info/list',['offer_id'=>[$art]],$config,false,6);
+    $http = $code;
+    $items = $reply['items'] ?? [];
+    $item = $items[0] ?? [];
+    if ($code !== 200 || !is_array($items) || count($items) !== 1 || ($item['offer_id'] ?? null) !== $art ||
+        (string)($item['id'] ?? $item['product_id'] ?? '') !== $row['listingId']) return [];
+    return $item;
+}
+
+function sale_admission_check_live_listing(array $row,array $config): void {
+    $art = $row['art'];
+    if ($row['channel'] === 'ozon') {
+        $item = sale_admission_ozon_listing($row,$config);
+        if (($item['is_archived'] ?? null) !== false ||
+            ($item['statuses']['moderate_status'] ?? null) !== 'approved' ||
+            ($item['statuses']['status'] ?? null) !== 'price_sent') {
+            throw new DomainException('Свежая проверка карточки Ozon не подтвердила готовность.');
+        }
+        $price = $item['price'] ?? null;
+        $currency = $item['currency_code'] ?? null;
+        if ($currency === null) {
+            [$code,$reply] = ozon('/v5/product/info/prices',
+                ['filter'=>['offer_id'=>[$art],'visibility'=>'ALL'],'limit'=>1],$config,false,6);
+            $items = $reply['items'] ?? [];
+            $item = $items[0] ?? [];
+            if ($code !== 200 || !is_array($items) || count($items) !== 1 ||
+                ($item['offer_id'] ?? null) !== $art || (string)($item['product_id'] ?? '') !== $row['listingId']) {
+                throw new DomainException('Свежая цена Ozon недоступна.');
+            }
+            $price = $item['price']['price'] ?? null;
+            $currency = $item['price']['currency_code'] ?? null;
+        }
+    } else {
+        $business = (int)$config['ym_business'];
+        $campaign = (int)$config['ym_campaign'];
+        [$code,$reply] = ym('POST',"/v2/businesses/$business/offer-mappings",['offerIds'=>[$art]],$config,6);
+        $items = $reply['result']['offerMappings'] ?? [];
+        $mapping = $items[0] ?? [];
+        $item = $mapping['offer'] ?? [];
+        $catalogIds = array_filter([$mapping['mapping']['marketSku'] ?? null, $item['marketSku'] ?? null],
+            static fn(mixed $id): bool => $id !== null);
+        $notReady = 'Свежая проверка карточки Маркета не подтвердила готовность.';
+        if ($code !== 200 || ($reply['status'] ?? '') !== 'OK' || !is_array($items) || count($items) !== 1 ||
+            !empty($reply['result']['paging']['nextPageToken']) || ($item['offerId'] ?? null) !== $art ||
+            ($item['archived'] ?? false) !== false || !$catalogIds ||
+            !in_array($item['cardStatus'] ?? null,['HAS_CARD_CAN_UPDATE','HAS_CARD_CAN_NOT_UPDATE'],true)) {
+            throw new DomainException($notReady);
+        }
+        foreach ($catalogIds as $catalogId) {
+            if ((!is_int($catalogId) && !is_string($catalogId)) || !preg_match('/^[1-9][0-9]*$/D',(string)$catalogId) ||
+                (string)$catalogId !== $row['listingId']) throw new DomainException($notReady);
+        }
+        if (($row['proof']['priceScope'] ?? null) === 'business') {
+            $currentPrice = $item['basicPrice'] ?? [];
+        } elseif (($row['proof']['priceScope'] ?? null) === 'campaign') {
+            [$code,$reply] = ym('POST',"/v2/campaigns/$campaign/offer-prices",['offerIds'=>[$art]],$config,6);
+            $items = $reply['result']['offers'] ?? [];
+            $item = $items[0] ?? [];
+            if ($code !== 200 || ($reply['status'] ?? '') !== 'OK' || !is_array($items) || count($items) !== 1 ||
+                !empty($reply['result']['paging']['nextPageToken']) || ($item['offerId'] ?? null) !== $art) {
+                throw new DomainException('Свежая цена целевого магазина Маркета недоступна.');
+            }
+            $currentPrice = $item['price'] ?? [];
+        } else {
+            throw new DomainException('Источник действующей цены Маркета не подтверждён.');
+        }
+        $price = $currentPrice['value'] ?? null;
+        $currency = $currentPrice['currencyId'] ?? null;
+    }
+    if ($currency !== ($row['channel'] === 'ozon' ? 'RUB' : 'RUR') || (!is_string($price) && !is_int($price) && !is_float($price)) ||
+        !preg_match('/^[0-9]+(?:[.]0{1,4})?$/D',(string)$price) || (int)$price !== $row['price']) {
+        throw new DomainException('Свежая цена площадки отличается от согласованной.');
+    }
+}

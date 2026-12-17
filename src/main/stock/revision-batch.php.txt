@@ -1,0 +1,559 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__ . '/revision.php';
+
+function batch_schema(PDO $db): void {
+    $db->exec('CREATE TABLE IF NOT EXISTS stock_revision_batches (
+        id TEXT PRIMARY KEY, version INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL
+    )');
+}
+
+function batch_load(PDO $db, string $id = ''): ?array {
+    if (!warehouse_catalog_has_table($db, 'stock_revision_batches')) return null;
+    $query = $db->prepare('SELECT id,version,state,data FROM stock_revision_batches ' .
+        ($id === '' ? "WHERE json_extract(data,'$.physical') IS NULL ORDER BY state='closed',rowid DESC LIMIT 1" : 'WHERE id=?'));
+    $query->execute($id === '' ? [] : [$id]);
+    $row = $query->fetch();
+    return $row ? ['id'=>$row['id'], 'version'=>(int)$row['version'], 'state'=>$row['state']]
+        + json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR) : null;
+}
+
+function batch_save(PDO $db, array $batch, bool $advanceVersion = true): array {
+    if ($advanceVersion) $batch['version']++;
+    $data = array_diff_key($batch, array_flip(['id','version','state']));
+    $db->prepare('INSERT INTO stock_revision_batches VALUES (?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET version=excluded.version,state=excluded.state,data=excluded.data')
+        ->execute([$batch['id'], $batch['version'], $batch['state'], json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
+    return $batch;
+}
+
+function batch_open_box(PDO $db, string $box): ?array {
+    $query = $db->prepare("SELECT id FROM stock_revision_batches WHERE state!='closed' AND json_extract(data,'$.box')=?");
+    $query->execute([$box]);
+    $id = $query->fetchColumn();
+    return $id ? batch_load($db, $id) : null;
+}
+
+function batch_input(string $input, bool $hinges = false): array {
+    if (strlen($input) > 16000) throw new InvalidArgumentException('Список слишком длинный.');
+    $re = '/^([1-9][0-9]{3,4})(?:\s*[-:]?\s*(L\s*\+\s*R|L|R))?(?:\s*[xх×*]\s*([1-9][0-9]{0,2}))?$/iuD';
+    $items = [];
+    foreach (preg_split('/[\r\n,;]+/u', $input, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $line) {
+        if (trim($line) === '') continue;
+        if (!preg_match($re, trim($line), $hit)) throw new InvalidArgumentException('Проверьте строку «'.mb_substr(trim($line), 0, 40).'».');
+        $type = strtoupper(preg_replace('/\s+/', '', $hit[2] ?? '') ?? '') ?: ($hinges ? 'L+R' : '');
+        $key = $hit[1].':'.$type;
+        $items[$key] ??= ['art'=>$hit[1], 'kind'=>$type, 'qty'=>0];
+        $items[$key]['qty'] += (int)($hit[3] ?? 1);
+    }
+    if (!$items || count($items) > 100 || array_sum(array_column($items, 'qty')) > 100) {
+        throw new InvalidArgumentException('Введите от 1 до 100 комплектов или деталей на ведомость.');
+    }
+    foreach ($items as $item) {
+        if ($item['kind'] !== '' && isset($items[$item['art'].':'])) {
+            throw new InvalidArgumentException('Для артикула '.$item['art'].' укажите вид каждой позиции: L+R, L или R.');
+        }
+    }
+    return $items;
+}
+
+function batch_text(mixed $value, int $limit): string {
+    if (!is_string($value) || mb_strlen($value) > $limit || preg_match('/[\x00-\x1f]/u', $value)) {
+        throw new InvalidArgumentException('Проверьте длину и формат текста ведомости.');
+    }
+    return trim($value);
+}
+
+function batch_json_file(string $path): array {
+    if (!is_file($path)) return [];
+    $contents = file_get_contents($path);
+    if ($contents === false) throw new RuntimeException('Снимок привязок или заказов недоступен.');
+    return json_decode($contents, true, 64, JSON_THROW_ON_ERROR);
+}
+
+function batch_article_scope(PDO $db, array $items): array {
+    $target = array_fill_keys(array_column($items, 'art'), true);
+    $rows = $orders = $links = [];
+    $history = warehouse_catalog_sync_revisions($db);
+    $marks = implode(',', array_fill(0, count($target), '?'));
+    $query = $db->prepare("SELECT collection,id,data FROM docs
+        WHERE collection IN ('parts','stockOrders','stockReturns') AND CAST(json_extract(data,'$.art') AS TEXT) IN ($marks)
+        ORDER BY collection,id");
+    $query->execute(array_keys($target));
+    foreach ($query as $row) {
+        $data = json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+        $art = (string)$data['art'];
+        if ($row['collection'] === 'parts') $rows[$art][$row['id']] = $data;
+        else $orders[$art][$row['id']] = $row['data'];
+    }
+    foreach (['map.json','listing-bindings.json','state.json','owner-orders.json'] as $name) {
+        $data = batch_json_file(data_root().'/sync-data/'.$name);
+        if ($name === 'state.json') {
+            foreach (['qty','warehouse_revisions','pending_stocks'] as $key) {
+                foreach (array_intersect_key($data[$key] ?? [], $target) as $art => $value) $links[$art][$key] = $value;
+            }
+            foreach ($data['pending_events'] ?? [] as $event) {
+                if (isset($target[$event['art'] ?? ''])) $links[$event['art']]['pending_events'][] = $event;
+            }
+        } elseif ($name === 'owner-orders.json') {
+            foreach ($data['sales'] ?? [] as $sale) {
+                $art = (string)($sale['art'] ?? '');
+                if (!isset($target[$art])) continue;
+                $orders[$art]['market:'.($sale['id'] ?? count($orders[$art] ?? []))] = [
+                    'status'=>$sale['status'] ?? '', 'state'=>$sale['state'] ?? '', 'date'=>$sale['date'] ?? '',
+                ];
+            }
+        } else {
+            foreach (array_intersect_key($data, $target) as $art => $value) $links[$art][$name] = $value;
+        }
+    }
+    foreach (array_intersect_key($history, $target) as $art => $revision) $links[$art]['stock_sync'] = $revision;
+    if (warehouse_catalog_has_table($db, 'warehouse_catalog')) {
+        $catalog = $db->prepare("SELECT art,part_id FROM warehouse_catalog WHERE art IN ($marks)");
+        $catalog->execute(array_keys($target));
+        foreach ($catalog as $row) $links[$row['art']]['catalog'] = $row['part_id'];
+    }
+    $shop = data_root().'/site-data/shop.sqlite';
+    if (is_file($shop)) {
+        $reader = new PDO('sqlite:'.$shop, null, null, [PDO::SQLITE_ATTR_OPEN_FLAGS=>PDO::SQLITE_OPEN_READONLY]);
+        foreach ($reader->query('SELECT id,status,items FROM orders') as $order) {
+            foreach (json_decode((string)$order['items'], true, 64, JSON_THROW_ON_ERROR) as $item) {
+                if (!is_array($item)) continue;
+                $art = (string)($item['art'] ?? $item['article'] ?? $item['offer_id'] ?? '');
+                if (isset($target[$art])) $orders[$art]['store:'.$order['id']] = ['status'=>$order['status']];
+            }
+        }
+    }
+    return [$rows,$orders,$links];
+}
+
+function batch_active_order(array $orders): bool {
+    foreach ($orders as $order) {
+        $row = is_string($order) ? json_decode($order, true, 64, JSON_THROW_ON_ERROR) : $order;
+        $closed = ['closed','done','sold','shipped','delivered','canceled','cancelled','returned','отменён','доставлен','возврат получен продавцом'];
+        if (!in_array(mb_strtolower((string)($row['status'] ?? $row['state'] ?? '')), $closed, true)) return true;
+    }
+    return false;
+}
+
+function batch_review(PDO $db, array $batch): array {
+    $items = $batch['items'];
+    [$rows,$orders,$links] = batch_article_scope($db, $items);
+    $map = stock_place_map($db);
+    $boxName = (string)($map[$batch['box']]['title'] ?? '');
+    $pns = stock_revision_pns($db);
+    $found = [];
+    foreach ($items as $key => $item) {
+        $art = $item['art'];
+        $parts = $rows[$art] ?? [];
+        $physical = $reserved = $available = $eligible = 0;
+        $locations = $names = $references = $markings = [];
+        $wrong = false;
+        $identity = false;
+        foreach ($parts as $id => $part) {
+            $name = (string)($part['tname'] ?? '');
+            $names[] = $name;
+            $markings[] = (string)($pns[$part['pnId'] ?? '']['pn'] ?? $part['pnText'] ?? '');
+            if ($item['kind'] !== '' &&
+                (preg_match('/динамик|сабвуфер/ui',$name) || (preg_match('/\bHP\b/i',$boxName)
+                    && !preg_match('/\bHP\b/i',$name) && preg_match('/\b(?:ASUS|Toshiba|Lenovo|Acer|Dell|MSI)\b/i',$name)))) $identity = true;
+            $qty = warehouse_catalog_units($part);
+            $reserved += ($part['status'] ?? '') === 'reserved' && empty($part['orderShipped']) ? $qty : 0;
+            $available += warehouse_catalog_available($part);
+            if (!stock_revision_countable($part)) continue;
+            $physical += $qty;
+            $placeId = (string)($part['placeId'] ?? '');
+            $location = (string)($part['location'] ?? '');
+            $box = stock_revision_box_of($map, $placeId);
+            $locations[] = $location ?: 'Без адреса';
+            $currentKind = $part['hingeKind'] ?? '';
+            if (($box && $box !== $batch['box']) || (!$placeId && $location !== '')) {
+                $wrong = true;
+                continue;
+            }
+            if (in_array($item['kind'], ['L','R'], true) && $currentKind !== $item['kind']) continue;
+            if ($item['kind'] === 'L+R' && !in_array($currentKind, ['', 'L+R'], true)) continue;
+            $eligible += $qty;
+            $references[$id] = $qty;
+        }
+        $active = batch_active_order($orders[$art] ?? []);
+        $found[$key] = $item + [
+            'physical'=>$physical, 'eligible'=>$eligible, 'available'=>$available, 'reserved'=>$reserved,
+            'names'=>array_values(array_unique(array_filter($names))), 'locations'=>array_values(array_unique($locations)),
+            'markings'=>array_values(array_unique(array_filter($markings))),
+            'missing'=>!$parts, 'activeOrder'=>$active, 'linked'=>!empty($links[$art]),
+            'syncPending'=>!empty($links[$art]['pending_stocks']) || !empty($links[$art]['pending_events']),
+            'identityConflict'=>$identity,
+            'otherLocation'=>$wrong, 'references'=>$references, 'existingIds'=>array_keys($parts),
+        ];
+    }
+    return ['rows'=>$found, 'stamp'=>hash('sha256', serialize([$batch['version'],$rows,$orders,$links,$map[$batch['box']] ?? null]))];
+}
+
+function batch_selected_ids(PDO $db, array $references, int $take): array {
+    $ids = [];
+    foreach ($references as $id => $qty) {
+        if ($take === 0) break;
+        $part = warehouse_catalog_document($db, 'parts', $id);
+        $count = min($qty, $take);
+        if ($qty > 1) {
+            $stockOrderId = (string)($part['stockOrderId'] ?? '');
+            $dealId = (string)($part['dealId'] ?? '');
+            if ($count < $qty && ($stockOrderId || $dealId || ($part['status'] ?? '') === 'reserved')) {
+                throw new DomainException('Частичный резерв сначала сверяется штатной складской операцией.');
+            }
+            $available = warehouse_catalog_article_quantity($db, (string)$part['art']);
+            $syncRevision = warehouse_catalog_sync_revisions($db)[$part['art']] ?? '';
+            $catalogRevision = warehouse_catalog_revision($db);
+            $selected = $count < $qty ? stock_change_units($db, $id, $part, $count, [], 'owner') : $id;
+            $raw = $db->prepare("SELECT data FROM docs WHERE collection='parts' AND id=?");
+            $raw->execute([$selected]);
+            $version = hash('sha256', (string)$raw->fetchColumn());
+            $raw->closeCursor();
+            $ids[] = $selected;
+            if ($count > 1) {
+                $beforeIds = warehouse_catalog_article_rows($db,(string)$part['art']);
+                stock_label_units($db, ['part'=>['id'=>$selected, 'version'=>$version]], 'owner');
+                $newIds = array_diff_key(warehouse_catalog_article_rows($db,(string)$part['art']),$beforeIds);
+                array_push($ids,...array_keys($newIds));
+            }
+            if (warehouse_catalog_article_quantity($db, (string)$part['art']) !== $available) {
+                throw new LogicException('Разделение изменило доступность артикула.');
+            }
+            if ($syncRevision !== '') $db->prepare('UPDATE stock_sync SET revision=? WHERE art=?')->execute([$syncRevision,$part['art']]);
+            if ($catalogRevision !== '') $db->prepare('UPDATE warehouse_catalog_revision SET revision=? WHERE id=1')->execute([$catalogRevision]);
+        } else $ids[] = $id;
+        $take -= $count;
+    }
+    if ($take || count($ids) !== count(array_unique($ids))) throw new DomainException('Количество изменилось. Обновите сверку.');
+    return $ids;
+}
+
+function batch_backup(): string {
+    $dir = data_root().'/stock-data/revision-backups';
+    if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) throw new RuntimeException('Резервная папка недоступна.');
+    $backup = $dir.'/'.gmdate('Ymd-His').'-'.bin2hex(random_bytes(6)).'.sqlite';
+    $source = new SQLite3(data_root().'/stock-data/stock.sqlite', SQLITE3_OPEN_READONLY);
+    $source->busyTimeout(3500);
+    $copy = new SQLite3($backup);
+    chmod($backup, 0600);
+    try {
+        if (!$source->backup($copy) || $copy->querySingle('PRAGMA integrity_check') !== 'ok') {
+            throw new RuntimeException('Не удалось проверить резервную копию.');
+        }
+    } finally {
+        $source->close();
+        $copy->close();
+    }
+    return basename($backup);
+}
+
+function batch_apply(PDO $db, array $batch, array $review): array {
+    $all = [];
+    $roots = [];
+    foreach ($review['rows'] as $key => $row) {
+        $decision = $batch['edits'][$key] ?? [];
+        $action = $decision['action'] ?? 'defer';
+        $art = $row['art'];
+        if ($action === 'defer') continue;
+        if ($row['activeOrder']) throw new DomainException("Артикул $art: проверьте открытый заказ.");
+        if ($row['syncPending']) throw new DomainException("Артикул $art: дождитесь завершения синхронизации.");
+        if ($row['identityConflict']) throw new DomainException("Артикул $art: тип или марка не совпадают. Сверьте карточку.");
+        if ($action === 'restore' && (!$row['missing'] || $row['linked'])) {
+            throw new DomainException("Артикул $art: найдена карточка или сохранённая привязка. Нужна ручная сверка.");
+        }
+        if ($action !== 'restore' && $row['missing']) throw new DomainException("Артикул $art отсутствует.");
+        if ($action !== 'restore' && $row['otherLocation']) throw new DomainException("Артикул $art: сначала уточните адрес.");
+        if ($row['qty'] !== $row['eligible'] && empty($decision['reason'])) {
+            throw new DomainException("Артикул $art: укажите решение по расхождению.");
+        }
+        $count = $action === 'restore' ? 0 : min($row['qty'], $row['eligible']);
+        if ($action === 'take' && $count < $row['qty']) throw new DomainException("Артикул $art: отдельно подтвердите излишек.");
+        $units = $count ? batch_selected_ids($db, $row['references'], $count) : [];
+        if (count($units) !== $count) throw new LogicException('Число выбранных ID не совпало со сверкой.');
+        $needed = $row['qty'] - $count;
+        if ($needed && !in_array($action, ['restore','add'], true)) throw new DomainException("Артикул $art: количество изменилось.");
+        if ($needed && !warehouse_catalog_document($db, 'donors', $batch['donor'])) {
+            throw new DomainException('Выберите реальную партию стока или донора для новых строк.');
+        }
+        if ($needed && empty($decision['title'])) throw new DomainException("Артикул $art: укажите название.");
+        $parent = $roots[$art] ?? '';
+        if ($parent === '') {
+            foreach ($row['existingIds'] as $candidate) {
+                if (empty(warehouse_catalog_document($db,'parts',$candidate)['splitFrom'])) { $parent = $candidate; break; }
+            }
+        }
+        if ($needed && $action === 'add' && $parent === '') throw new DomainException("Артикул $art: не найдена исходная карточка.");
+        for ($i = 0; $i < $needed; $i++) {
+            $id = 'unit-'.bin2hex(random_bytes(12));
+            $data = ['art'=>$art, 'qty'=>1, 'status'=>'stock','hold'=>true,'donorId'=>$batch['donor'],
+                'tname'=>$decision['title'],'pnText'=>$decision['pn'] ?? '', 'task'=>'Требует исследования'];
+            if ($row['kind'] !== '') $data += ['hingeKind'=>$row['kind'], 'category'=>'Петли'];
+            if ($parent !== '') $data['splitFrom'] = $parent;
+            $parent = $parent ?: $id;
+            $roots[$art] = $parent;
+            stock_save_document($db, 'parts', $id, $data);
+            stock_movement_log($db, 'parts', $id, "$art · $decision[title]", ['qty'=>[0,1], 'hold'=>[false,true]], 'owner');
+            $units[] = $id;
+        }
+        foreach (array_slice($units,0,$count) as $id) {
+            $part = warehouse_catalog_document($db,'parts',$id);
+            $patch = [];
+            if ($row['kind'] && empty($part['hingeKind'])) $patch['hingeKind'] = $row['kind'];
+            if (!empty($decision['pn'])) {
+                if (!empty($part['pnId'])) throw new DomainException("Артикул $art: связанный PN измените в карточке вручную.");
+                $patch['pnText'] = $decision['pn'];
+            }
+            if ($patch) stock_save_document($db,'parts',$id,array_replace($part,$patch));
+        }
+        $all[$key] = $units;
+    }
+    if (!$all) throw new InvalidArgumentException('Выберите хотя бы одну подтверждённую строку.');
+    $batch['units'] = array_values(array_merge(...array_values($all)));
+    $batch['state'] = 'applied';
+    return $batch;
+}
+
+function batch_placement(PDO $db, array $batch): array {
+    $query = $db->prepare("SELECT id,data FROM docs WHERE collection='parts' AND id IN (SELECT value FROM json_each(?))");
+    $query->execute([json_encode($batch['units'], JSON_THROW_ON_ERROR)]);
+    $placed = [];
+    foreach ($query as $row) {
+        $part = json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+        if (($part['placeId'] ?? '') === $batch['box'] && stock_revision_countable($part) && warehouse_catalog_units($part) === 1) {
+            $placed[] = (string)$row['id'];
+        }
+    }
+    return ['placed'=>$placed, 'history'=>$batch['scanHistory'] ?? []];
+}
+
+function batch_record_scan(PDO $db, array $batch, array $scan): array {
+    $scan['at'] = gmdate('c');
+    $batch['scanHistory'] = array_slice([$scan, ...($batch['scanHistory'] ?? [])], 0, 200);
+    // Scan receipts for the same applied batch use the same structure version.
+    batch_save($db, $batch, false);
+    return ['scan'=>$scan, 'placement'=>batch_placement($db, $batch)];
+}
+
+function batch_scan(PDO $db, array $batch, string $code): array {
+    if ($batch['state'] !== 'applied') throw new DomainException('Сначала подтвердите ведомость.');
+    $target = $batch['box'];
+    $place = stock_place_row($db,$target);
+    if (($place['kind'] ?? '') !== 'box') throw new DomainException('Коробка недоступна.');
+    $address = stock_place_label($db,$target);
+    if ($code === 'TR1P'.$target) return batch_record_scan($db, $batch, ['state'=>'box','address'=>$address]);
+    if (!preg_match('/^TR1U([A-Za-z0-9_-]{1,128})$/D',$code,$hit)) {
+        throw new InvalidArgumentException('Нужен QR единицы из этой ведомости.');
+    }
+    $id = stock_unit_canonical($db,$hit[1]);
+    if (!in_array($id,$batch['units'],true)) throw new DomainException('Этой единицы нет в подтверждённой ведомости.');
+    $part = warehouse_catalog_document($db,'parts',$id);
+    if (!stock_revision_countable($part) || warehouse_catalog_units($part) !== 1) {
+        throw new DomainException('Единицу отгрузили или её состояние изменилось.');
+    }
+    $current = $part['placeId'] ?? '';
+    $scanned = $batch['scannedUnits'] ?? [];
+    $state = in_array($id, $scanned, true) ? 'duplicate' : 'same';
+    if ($current !== $target) {
+        if ($current || !empty($part['location'])) throw new DomainException('У единицы другой адрес. Сверьте его перед переносом.');
+        $next = stock_place_bind_part($db,array_replace($part,['placeId'=>$target]));
+        stock_guard_part_edit($db,$part,$next);
+        stock_save_part($db,$id,$part,$next,'owner');
+        $state = 'placed';
+    }
+    if (!in_array($id, $scanned, true)) $batch['scannedUnits'] = [...$scanned, $id];
+    return batch_record_scan($db, $batch, ['state'=>$state,'id'=>$id,'art'=>$part['art'],'name'=>$part['tname'] ?? '', 'address'=>$address]);
+}
+
+function batch_research_schema(PDO $db): void {
+    $db->exec('CREATE TABLE IF NOT EXISTS stock_revision_research (
+        unit TEXT PRIMARY KEY, batch TEXT NOT NULL, queued TEXT NOT NULL, completed TEXT
+    )');
+}
+
+function batch_research_list(PDO $db): array {
+    if (!warehouse_catalog_has_table($db,'stock_revision_research')) return [];
+    return $db->query("SELECT unit,queued FROM stock_revision_research WHERE completed IS NULL ORDER BY queued,unit")->fetchAll();
+}
+
+function batch_finish(PDO $db, array $batch): array {
+    if ($batch['state'] !== 'applied') throw new DomainException('Ведомость не ожидает закрытия.');
+    $revision = stock_revision_read();
+    $place = $batch['box'];
+    $entry = null;
+    $parts = stock_revision_parts($db);
+    $map = stock_place_map($db);
+    $open = $revision['open'] ?? null;
+    $controlId = '';
+    if (isset($open['boxes'][$place])) {
+        $controlId = $open['id'];
+        $summary = stock_revision_summary($open,$parts,$map);
+        foreach ($summary['boxes'] as $candidate) if ($candidate['id'] === $place) $entry = $candidate;
+    } else {
+        foreach ($revision['history'] as $event) {
+            foreach ($event['boxes'] as $candidate) {
+                if ($candidate['id'] === $place && isset($candidate['startedAt'])
+                    && strtotime($candidate['startedAt']) >= strtotime($batch['appliedAt'])) {
+                    $entry = $candidate;
+                    $controlId = $event['id'];
+                    break 2;
+                }
+            }
+        }
+    }
+    if (!$entry || $entry['status'] !== 'checked' || !isset($entry['startedAt'])
+        || strtotime($entry['startedAt']) < strtotime($batch['appliedAt'])) {
+        throw new DomainException('Проведите контрольную ревизию после сохранения партии и отметьте коробку проверенной.');
+    }
+    $verified = [];
+    foreach (array_intersect($batch['units'],$entry['foundIds'] ?? []) as $id) {
+        $part = $parts[$id] ?? [];
+        if (stock_revision_countable($part) && warehouse_catalog_units($part) === 1
+            && stock_revision_box_of($map,(string)($part['placeId'] ?? '')) === $place) $verified[] = $id;
+    }
+    if ((count($verified) < count($batch['units']) || $entry['shortage'] || $entry['wrong'] || $entry['unknown'])
+        && empty($entry['ack'])) {
+        throw new DomainException('Зафиксируйте расхождения в контрольной ревизии.');
+    }
+    batch_research_schema($db);
+    $query = $db->prepare('INSERT OR IGNORE INTO stock_revision_research(unit,batch,queued) VALUES(?,?,?)');
+    $now = gmdate('c');
+    foreach ($verified as $id) $query->execute([$id,$batch['id'],$now]);
+    $batch['state'] = 'closed';
+    $batch['verified'] = count($verified);
+    $batch['controlId'] = $controlId;
+    $batch['closedAt'] = $now;
+    return batch_save($db,$batch);
+}
+
+function batch_operation(PDO $db, array $request): array {
+    $action = $request['action'] ?? '';
+    $id = (string)($request['id'] ?? '');
+    $backup = '';
+    if ($action === 'research-done') {
+        $unit = (string)($request['unit'] ?? '');
+        if (!stock_photo_id($unit) || !warehouse_catalog_has_table($db,'stock_revision_research')) {
+            throw new InvalidArgumentException('Задача исследования не найдена.');
+        }
+        $db->prepare('UPDATE stock_revision_research SET completed=? WHERE unit=? AND completed IS NULL')
+            ->execute([gmdate('c'),$unit]);
+        return ['research'=>batch_research_list($db)];
+    }
+    if ($id !== '' && !preg_match('/^[a-f0-9]{32}$/D',$id)) throw new InvalidArgumentException('Неизвестная ведомость.');
+    if ($action === 'apply') {
+        $current = batch_load($db, $id);
+        if ($current && $current['state'] !== 'draft' && hash_equals($current['appliedStamp'] ?? '', (string)($request['stamp'] ?? ''))) {
+            return ['batch'=>$current];
+        }
+        if (!$current || !empty($current['physical']) || $current['state'] !== 'draft') throw new DomainException('Черновик уже обработан.');
+        $probe = batch_review($db,$current);
+        if (!is_string($request['stamp'] ?? null) || !hash_equals($probe['stamp'],$request['stamp'])) {
+            throw new DomainException('Остатки, заказы или привязки изменились. Повторите сверку.');
+        }
+        $restore = [];
+        foreach ($probe['rows'] as $key=>$row) {
+            if (($current['edits'][$key]['action'] ?? '') === 'restore' && $row['missing'] && !$row['linked']) {
+                $restore[] = $row['art'];
+            }
+        }
+        if ($restore && is_file(data_root().'/sync-data/config.json')) {
+            require_once DOCROOT.'/app/stock-articles.php';
+            $conflicts = stock_article_platform_conflicts(array_values(array_unique($restore)));
+            if ($conflicts) throw new DomainException('Найдены карточки на площадках: '.implode(', ',$conflicts).'. Сверьте привязки.');
+        }
+        $backup = batch_backup();
+    }
+    return stock_transaction($db, static function () use ($db,$request,$action,$id,$backup) {
+        batch_schema($db);
+        $current = batch_load($db, $id);
+        if ($action === 'new') {
+            $box = (string)($request['box'] ?? '');
+            if (batch_open_box($db,$box)) throw new DomainException('В этой коробке уже есть открытая ведомость.');
+            $place = stock_place_row($db,$box);
+            if (($place['kind'] ?? '') !== 'box') throw new InvalidArgumentException('Выберите коробку.');
+            return ['batch'=>batch_save($db, ['id'=>bin2hex(random_bytes(16)), 'version'=>0, 'state'=>'draft',
+                'box'=>$box,'hinges'=>str_contains(mb_strtolower($place['title'] ?? ''),'петли'),
+                'input'=>'','items'=>[],'edits'=>[],'donor'=>'','units'=>[]])];
+        }
+        if (!$current || !empty($current['physical']) || $current['id'] !== $id || ($request['version'] ?? null) !== $current['version']) {
+            throw new DomainException('Ведомость изменилась. Откройте свежий черновик.');
+        }
+        if ($action === 'scan') return batch_scan($db,$current,trim((string)($request['code'] ?? '')));
+        if ($action === 'finish') return ['batch'=>batch_finish($db,$current)];
+        if ($action === 'save' && $current['state'] === 'draft') {
+            $current['input'] = (string)($request['input'] ?? '');
+            if (isset($request['hinges'])) $current['hinges'] = $request['hinges'] === true;
+            $current['items'] = batch_input($current['input'],!empty($current['hinges']));
+            $current['donor'] = (string)($request['donor'] ?? '');
+            $current['edits'] = [];
+            foreach ($current['items'] as $key => $_) {
+                $row = $request['edits'][$key] ?? [];
+                $selected = $row['action'] ?? 'defer';
+                if (!in_array($selected,['defer','take','restore','add'],true)) throw new InvalidArgumentException('Неизвестное решение.');
+                $current['edits'][$key] = ['action'=>$selected,'title'=>batch_text($row['title'] ?? '',160),
+                    'pn'=>batch_text($row['pn'] ?? '',160),'reason'=>batch_text($row['reason'] ?? '',200)];
+            }
+            $current = batch_save($db,$current);
+            return ['batch'=>$current,'review'=>batch_review($db,$current)];
+        }
+        if ($action === 'apply' && $current['state'] === 'draft') {
+            $review = batch_review($db,$current);
+            if (!is_string($request['stamp'] ?? null) || !hash_equals($review['stamp'], $request['stamp'])) {
+                throw new DomainException('Остатки, заказы или привязки изменились. Повторите сверку.');
+            }
+            $current = batch_apply($db,$current,$review);
+            $current['backup'] = $backup;
+            $current['appliedStamp'] = $review['stamp'];
+            $current['appliedAt'] = gmdate('c');
+            return ['batch'=>batch_save($db,$current)];
+        }
+        throw new DomainException('Операция недоступна в текущем состоянии ведомости.');
+    });
+}
+
+function batch_endpoint(string $csrf, bool $owner): void {
+    if (!$owner) { stock_json(403,['error'=>'Ведомость доступна владельцу.']); return; }
+    try {
+        $db = stock_db();
+        $method = $_SERVER['REQUEST_METHOD'] ?? '';
+        if ($method === 'GET') {
+            if (($_GET['view'] ?? '') === 'research') { stock_json(200,['research'=>batch_research_list($db)]); return; }
+            $batch = batch_load($db);
+            stock_json(200,['batch'=>$batch,
+                'placement'=>($batch['state'] ?? '') === 'applied' ? batch_placement($db, $batch) : null,
+                'review'=>$batch && $batch['state'] === 'draft' && $batch['items'] ? batch_review($db,$batch) : null]);
+            return;
+        }
+        if ($method !== 'POST') { stock_json(405,['error'=>'Требуется POST.']); return; }
+        if (!hash_equals($csrf, (string)($_SERVER['HTTP_X_STOCK_CSRF'] ?? ''))) { stock_json(403,['error'=>'Сессия устарела.']); return; }
+        $body = file_get_contents('php://input', false, null, 0, 131073);
+        if ($body === false || strlen($body) > 131072) { stock_json(413,['error'=>'Слишком большая ведомость.']); return; }
+        $request = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
+        if (!is_array($request)) throw new InvalidArgumentException('Проверьте формат ведомости.');
+        $result = batch_operation($db,$request);
+        if (($result['batch']['state'] ?? '') === 'applied') {
+            $result['placement'] = batch_placement($db, $result['batch']);
+        }
+        if (($request['action'] ?? '') === 'finish') {
+            $current = stock_revision_read();
+            $open = $current['open'] ?? null;
+            $batch = $result['batch'];
+            if (($open['id'] ?? null) === $batch['controlId'] && ($open['scope'] ?? '') === 'box'
+                && ($open['placeId'] ?? '') === $batch['box'] && count($open['boxes']) === 1) {
+                try { stock_revision_apply($db,['action'=>'close','role'=>'owner','updatedAt'=>$current['updatedAt']],'owner'); }
+                catch (Throwable $error) {
+                    error_log('batch revision close: '.$error->getMessage());
+                    $result['notice'] = 'Ведомость закрылась. Закройте изменившуюся контрольную ревизию отдельно.';
+                }
+            }
+        }
+        stock_json(200,$result);
+    } catch (InvalidArgumentException | JsonException $error) {
+        stock_json(422,['error'=>$error->getMessage()]);
+    } catch (DomainException $error) {
+        stock_json(409,['error'=>$error->getMessage()]);
+    } catch (Throwable $error) {
+        error_log('batch revision: '.$error->getMessage());
+        stock_json(500,['error'=>'Не удалось обработать ведомость.']);
+    }
+}

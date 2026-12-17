@@ -1,0 +1,933 @@
+<?php
+declare(strict_types=1);
+function stock_unit_canonical(PDO $db, string $label): string {
+    if (!warehouse_catalog_has_table($db,'stock_revision_aliases')) return $label;
+    $q = $db->prepare('SELECT unit FROM stock_revision_aliases WHERE label=?');
+    $q->execute([$label]);
+    $id = $q->fetchColumn();
+    return $id===false ? $label : (string)$id;
+}
+
+function stock_load_sale_admission(PDO $db): bool {
+    if (function_exists('sale_admission_guard_part')) return true;
+    if (!warehouse_catalog_has_table($db, 'sale_admissions')) return false;
+    require_once DOCROOT . '/sync/sale-admission.php';
+    return true;
+}
+
+function stock_transaction(PDO $db, callable $work): mixed {
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $result = $work();
+        $db->exec('COMMIT');
+        return $result;
+    } catch (Throwable $error) {
+        $db->exec('ROLLBACK');
+        throw $error;
+    }
+}
+
+function stock_enroll_article(PDO $db, string $art): void {
+    if ($art === '' || !warehouse_catalog_article_rows($db, $art)) {
+        throw new DomainException('Артикул не найден на складе.');
+    }
+    $db->exec('CREATE TABLE IF NOT EXISTS stock_sync (art TEXT PRIMARY KEY, revision TEXT NOT NULL)');
+    $db->exec("CREATE INDEX IF NOT EXISTS stock_parts_article_id ON docs (CAST(json_extract(data,'$.art') AS TEXT), id) WHERE collection='parts'");
+    $db->prepare('INSERT OR IGNORE INTO stock_sync (art,revision) VALUES (?,lower(hex(randomblob(16))))')->execute([$art]);
+}
+
+function stock_part_changed(PDO $db, array $before, array $after): void {
+    $oldArt = (string)($before['art'] ?? '');
+    $newArt = (string)($after['art'] ?? '');
+    if ($oldArt === $newArt && warehouse_catalog_available($before) === warehouse_catalog_available($after) &&
+        empty($before['avitoStockHold']) === empty($after['avitoStockHold'])) return;
+    foreach (array_unique([$oldArt, $newArt]) as $art) {
+        if ($art === '') continue;
+        if (warehouse_catalog_has_table($db, 'stock_sync')) {
+            $db->prepare('UPDATE stock_sync SET revision=lower(hex(randomblob(16))) WHERE art=?')->execute([$art]);
+        }
+        if (warehouse_catalog_revision($db) !== '') {
+            $query = $db->prepare('SELECT 1 FROM warehouse_catalog WHERE art=?');
+            $query->execute([$art]);
+            if ($query->fetchColumn()) warehouse_catalog_mark($db);
+        }
+    }
+}
+
+function stock_guard_part_edit(PDO $db, array $before, array $after): void {
+    if (stock_load_sale_admission($db)) sale_admission_guard_part($db, $before, $after);
+    if ($after && !empty($before['intakeReceipt'])) {
+        foreach (['intakeReceipt', 'intakeSaleApproval', 'intakeIdentityReviewed'] as $field) {
+            if (($before[$field] ?? null) !== ($after[$field] ?? null)) {
+                throw new DomainException('Используйте допуск в партии поступления.');
+            }
+        }
+        if (!empty($before['hold']) && empty($after['hold'])) {
+            throw new DomainException('Используйте допуск в партии поступления.');
+        }
+    }
+    $free = ['stock', 'listed'];
+    $old = $before['status'] ?? 'stock';
+    $new = $after['status'] ?? 'stock';
+    if ($after && $old !== $new && !(in_array($old, $free, true) && in_array($new, $free, true))) {
+        throw new DomainException('Используйте складскую операцию для изменения этого статуса.');
+    }
+    if (!$after && (in_array($old, ['reserved', 'returning'], true) || ($old === 'sold' && !empty($before['soldAt'])))) {
+        throw new DomainException('Эта запись участвует в продаже, брони или возврате.');
+    }
+    if ($after && !in_array($old, $free, true) && warehouse_catalog_units($before) !== warehouse_catalog_units($after)) {
+        throw new DomainException('Количество в брони, продаже или возврате меняется через складские операции.');
+    }
+    if ($after) {
+        foreach (['dealId', 'stockOrderId', 'stockReturnId', 'orderShipped', 'avitoStockHold'] as $field) {
+            if (($before[$field] ?? '') !== ($after[$field] ?? '')) {
+                throw new DomainException('Связи с заказом, сделкой и возвратом меняются через складские операции.');
+            }
+        }
+        stock_guard_finished_place($before, $after);
+    }
+    $art = (string)($before['art'] ?? '');
+    if ($after && $art !== '' && (string)($after['art'] ?? '') !== $art &&
+        (!empty($before['splitFrom']) || count(warehouse_catalog_article_rows($db, $art)) > 1 ||
+            array_key_exists($art, warehouse_catalog_sync_revisions($db)))) {
+        throw new DomainException('Этот артикул закреплён за остатками или площадками.');
+    }
+}
+
+function stock_guard_deal_edit(PDO $db, array $before, array $after): void {
+    if (!$after || ($before && (($before['stage'] ?? 'new') !== ($after['stage'] ?? 'new') ||
+        ($before['partIds'] ?? []) !== ($after['partIds'] ?? [])))) {
+        throw new DomainException('Используйте операции внутри сделки.');
+    }
+    if (!$before) {
+        if (($after['stage'] ?? 'new') !== 'new') throw new DomainException('Создайте сделку на этапе «Новая».');
+        foreach ($after['partIds'] ?? [] as $id) {
+            stock_check_part(warehouse_catalog_document($db, 'parts', (string)$id), ['stock', 'listed']);
+        }
+    }
+}
+
+function stock_save_document(PDO $db, string $collection, string $id, array $data): void {
+    $data['updatedAt'] = gmdate('Y-m-d\TH:i:s\Z');
+    $db->prepare('INSERT INTO docs (collection,id,data) VALUES (?,?,?) ON CONFLICT(collection,id) DO UPDATE SET data=excluded.data')
+        ->execute([$collection, $id, json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]);
+}
+
+function stock_movement_log(PDO $db, string $collection, string $id, string $label, array $changes, string $actor): void {
+    stock_save_document($db, 'log', 'movement-' . bin2hex(random_bytes(12)), [
+        'at' => gmdate('Y-m-d\TH:i:s\Z'), 'by' => $actor, 'col' => $collection, 'doc' => $id,
+        'act' => 'update', 'label' => $label, 'ch' => $changes,
+    ]);
+}
+
+function stock_save_part(PDO $db, string $id, array $before, array $after, string $actor): void {
+    if ($actor !== 'sync' && ($before['status'] ?? '') !== 'returning' && stock_load_sale_admission($db)) {
+        sale_admission_guard_part($db, $before, $after);
+    }
+    if (($after['status'] ?? '') !== 'reserved') unset($after['avitoStockHold']);
+    stock_save_document($db, 'parts', $id, $after);
+    stock_part_changed($db, $before, $after);
+    $changes = [];
+    foreach (['status', 'qty', 'location', 'soldPrice', 'dealId', 'returnAt'] as $field) {
+        $from = $field === 'qty' && $before ? warehouse_catalog_units($before) : ($before[$field] ?? '');
+        $to = $field === 'qty' ? warehouse_catalog_units($after) : ($after[$field] ?? '');
+        if ($from !== $to) $changes[$field] = [$from, $to];
+    }
+    if ($changes) stock_movement_log($db, 'parts', $id, trim(($after['art'] ?? '') . ' ' . ($after['tname'] ?? '')), $changes, $actor);
+}
+
+function stock_movement_document(PDO $db, string $collection, mixed $reference): array {
+    if (!is_array($reference) || !stock_photo_id($reference['id'] ?? null) ||
+        !is_string($reference['version'] ?? null) || !preg_match('/^[a-f0-9]{64}$/D', $reference['version'])) {
+        throw new InvalidArgumentException('Нужна выбранная запись склада. Обновите страницу.');
+    }
+    $query = $db->prepare('SELECT data FROM docs WHERE collection=? AND id=?');
+    $query->execute([$collection, $reference['id']]);
+    $raw = $query->fetchColumn();
+    if ($raw === false || !hash_equals(hash('sha256', $raw), $reference['version'])) {
+        throw new DomainException('Запись изменилась. Закройте форму, обновите страницу и проверьте её ещё раз.');
+    }
+    return json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
+}
+
+function stock_movement_today(): string {
+    return (new DateTimeImmutable('now', new DateTimeZone('Europe/Moscow')))->format('Y-m-d');
+}
+
+function stock_movement_date(mixed $input): string {
+    if ($input === null || $input === '') return stock_movement_today();
+    if (!is_string($input) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $input, $parts) ||
+        !checkdate((int)$parts[2], (int)$parts[3], (int)$parts[1])) {
+        throw new InvalidArgumentException('Укажите действительную дату.');
+    }
+    return $input;
+}
+
+function stock_movement_amount(mixed $input): int {
+    if ($input === null || $input === '') return 0;
+    if (!is_numeric($input) || !is_finite((float)$input) || (float)$input < 0 || (float)$input > 999999999) {
+        throw new InvalidArgumentException('Укажите неотрицательную сумму.');
+    }
+    return (int)round((float)$input * 100);
+}
+
+function stock_movement_units(mixed $input): int {
+    if (!is_int($input) || $input < 1 || $input > 999999) throw new InvalidArgumentException('Укажите целое количество деталей.');
+    return $input;
+}
+
+function stock_back_status(array $part): string {
+    if (in_array($part['status'] ?? '', ['stock', 'listed'], true)) return $part['status'];
+    if (in_array($part['prevStatus'] ?? '', ['stock', 'listed'], true)) return $part['prevStatus'];
+    return empty($part['listedAt']) ? 'stock' : 'listed';
+}
+
+function stock_clear_sale(array $part): array {
+    foreach (['prevStatus', 'reservedAt', 'soldAt', 'soldPrice', 'saleCost', 'pricePending', 'saleNote', 'account',
+        'adj', 'clientId', 'dealId', 'channel', 'stockOrderId', 'orderShipped', 'stockReturnId',
+        'returnAt', 'returnNote', 'restock', 'avitoStockHold'] as $field) {
+        unset($part[$field]);
+    }
+    return $part;
+}
+
+function stock_change_units(PDO $db, string $id, array $part, int $units, array $patch, string $actor): string {
+    $quantity = warehouse_catalog_units($part);
+    if ($units < 1 || $units > $quantity) throw new DomainException('На складской записи недостаточно штук.');
+    $changed = array_replace($part, $patch, ['qty' => $units]);
+    if ($units === $quantity) {
+        stock_save_part($db, $id, $part, $changed, $actor);
+        return $id;
+    }
+    stock_save_part($db, $id, $part, array_replace($part, ['qty' => $quantity - $units]), $actor);
+    $split = 'unit-' . bin2hex(random_bytes(12));
+    $changed['splitFrom'] = $part['splitFrom'] ?? $id;
+    unset($changed['publicationRegistration'], $changed['alsoIn']);
+    stock_save_part($db, $split, [], $changed, $actor);
+    return $split;
+}
+
+function stock_check_part(array $part, array $allowed, string $dealId = '', string $orderId = ''): void {
+    $status = $part['status'] ?? '';
+    if (in_array($status, $allowed, true) && warehouse_catalog_units($part) > 0) {
+        if ($status === 'reserved' && ((string)($part['dealId'] ?? '') !== $dealId ||
+            (string)($part['stockOrderId'] ?? '') !== $orderId)) {
+            throw new DomainException('Артикул ' . ($part['art'] ?? '') . ' уже закреплён за другой сделкой или заказом.');
+        }
+        if (!in_array($status, ['stock', 'listed'], true) || empty($part['hold'])) return;
+    }
+    throw new DomainException('Артикул ' . ($part['art'] ?? '') . ' недоступен для этого действия. Проверьте статус и остаток.');
+}
+
+function stock_movement_client(PDO $db, array $request, array $part, string $actor): string {
+    $name = trim((string)($request['client'] ?? ''));
+    if ($name === '') return (string)($part['clientId'] ?? '');
+    $query = $db->query("SELECT id,data FROM docs WHERE collection='clients'");
+    foreach ($query->fetchAll() as $row) {
+        $client = json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+        foreach (['name', 'phone', 'avito'] as $field) {
+            if (strcasecmp((string)($client[$field] ?? ''), $name) === 0 ||
+                (function_exists('mb_strtolower') && mb_strtolower((string)($client[$field] ?? '')) === mb_strtolower($name))) return $row['id'];
+        }
+    }
+    $id = 'client-' . bin2hex(random_bytes(12));
+    stock_save_document($db, 'clients', $id, ['name' => $name, 'createdAt' => stock_movement_today(), 'by' => $actor]);
+    return $id;
+}
+
+function stock_begin_return(PDO $db, string $id, array $part, string $date, string $note, string $actor): array {
+    $after = array_replace($part, [
+        'status' => 'returning', 'returnAt' => $date, 'returnNote' => $note, 'returns' => (int)($part['returns'] ?? 0) + 1,
+    ]);
+    if (($part['status'] ?? '') === 'reserved') {
+        unset($after['soldPrice'], $after['saleCost'], $after['pricePending'], $after['reservedAt']);
+    }
+    if (($part['status'] ?? '') === 'sold' || (($part['status'] ?? '') === 'returning' &&
+        (!empty($part['soldAt']) || !empty($part['soldPrice']) || !empty($part['saleCost'])))) {
+        $returnId = 'return-' . bin2hex(random_bytes(12));
+        $after['stockReturnId'] = $returnId;
+        stock_save_document($db, 'stockReturns', $returnId, [
+            'partId' => $id, 'art' => $part['art'] ?? '', 'name' => $part['tname'] ?? '', 'stockOrderId' => $part['stockOrderId'] ?? '',
+            'soldAt' => ($part['soldAt'] ?? '') ?: substr((string)($part['updatedAt'] ?? $date), 0, 10),
+            'soldPrice' => $part['soldPrice'] ?? '', 'saleCost' => $part['saleCost'] ?? '',
+            'pricePending' => !empty($part['pricePending']), 'account' => $part['account'] ?? '',
+            'channel' => $part['channel'] ?? '', 'qty' => warehouse_catalog_units($part),
+            'returnAt' => $date, 'returnNote' => $note, 'refunds' => [], 'inspection' => '',
+        ]);
+    }
+    stock_save_part($db, $id, $part, $after, $actor);
+    return $after;
+}
+
+function stock_split_return(PDO $db, string $id, array $part, int $units, string $actor): array {
+    $quantity = warehouse_catalog_units($part);
+    if ($units > $quantity) throw new DomainException('Количество возврата больше проданного.');
+    if ($units === $quantity) return [$id, $part];
+    $left = array_replace($part, ['qty' => $quantity - $units]);
+    $returned = array_replace($part, ['qty' => $units, 'splitFrom' => $part['splitFrom'] ?? $id]);
+    unset($returned['publicationRegistration'], $returned['alsoIn']);
+    foreach (['soldPrice', 'saleCost'] as $field) {
+        if (!is_numeric($part[$field] ?? null)) continue;
+        $total = (int)round((float)$part[$field] * 100);
+        $share = (int)round($total * ($units / $quantity));
+        $returned[$field] = $share / 100;
+        $left[$field] = ($total - $share) / 100;
+    }
+    foreach ($part['adj'] ?? [] as $index => $adjustment) {
+        $total = (int)round((float)$adjustment['amount'] * 100);
+        $share = (int)round($total * ($units / $quantity));
+        $returned['adj'][$index]['amount'] = $share / 100;
+        $left['adj'][$index]['amount'] = ($total - $share) / 100;
+    }
+    $split = 'unit-' . bin2hex(random_bytes(12));
+    stock_save_part($db, $id, $part, $left, $actor);
+    $orderId = (string)($part['stockOrderId'] ?? '');
+    if ($orderId !== '') {
+        $order = warehouse_catalog_document($db, 'stockOrders', $orderId);
+        if (!$order) throw new DomainException('Не найдена связанная позиция заказа.');
+        $order['partIds'][] = $split;
+        stock_save_document($db, 'stockOrders', $orderId, $order);
+    }
+    return [$split, $returned];
+}
+
+function stock_inspect_return(PDO $db, string $id, array $part, bool $defective, string $actor): void {
+    stock_check_part($part, ['returning']);
+    // Предыдущие версии базы помечали возврат прямо на складской записи.
+    if (empty($part['stockReturnId']) && (!empty($part['soldAt']) || !empty($part['soldPrice']) || !empty($part['saleCost']))) {
+        $part = stock_begin_return($db, $id, array_replace($part, ['returns' => max(0, (int)($part['returns'] ?? 0) - 1)]),
+            (string)(($part['returnAt'] ?? '') ?: stock_movement_today()), (string)($part['returnNote'] ?? ''), $actor);
+    }
+    $status = $defective ? 'defect' : stock_back_status($part);
+    $returnId = (string)($part['stockReturnId'] ?? '');
+    if ($returnId !== '') {
+        $record = warehouse_catalog_document($db, 'stockReturns', $returnId);
+        if (!$record) throw new DomainException('Не найдена исходная запись этой продажи.');
+        stock_save_document($db, 'stockReturns', $returnId, array_replace($record, [
+            'inspection' => $defective ? 'defect' : 'stock', 'receivedAt' => stock_movement_today(),
+        ]));
+    }
+    $after = array_replace(stock_clear_sale($part), ['status' => $status]);
+    if ($defective) {
+        $after['writtenOffAt'] = stock_movement_today();
+        $after['defect'] = trim(($part['defect'] ?? '') . '; Брак после возврата', '; ');
+    }
+    stock_save_part($db, $id, $part, $after, $actor);
+}
+
+function stock_refund(PDO $db, array $request): void {
+    $record = stock_movement_document($db, 'stockReturns', $request['record'] ?? null);
+    $cents = stock_movement_amount($request['amount'] ?? null);
+    $date = stock_movement_date($request['date'] ?? null);
+    $refunded = array_sum(array_map(static fn($refund) => stock_movement_amount($refund['amount']), $record['refunds']));
+    if ($cents <= 0 || (!$record['pricePending'] && is_numeric($record['soldPrice']) &&
+        $refunded + $cents > stock_movement_amount($record['soldPrice']))) {
+        throw new DomainException('Введите фактически возвращённую сумму в пределах оплаты.');
+    }
+    $record['refunds'][] = ['date' => $date, 'amount' => $cents / 100, 'account' => trim((string)($request['account'] ?? ''))];
+    stock_save_document($db, 'stockReturns', $request['record']['id'], $record);
+}
+
+function stock_avito_order_number(string $note): ?string {
+    return preg_match('~^(?:заказ(?:\s+(?:авито|avito))?\s*)?[№#]?\s*([0-9]{8,32})$~iuD', trim($note), $number)
+        ? $number[1] : null;
+}
+
+function stock_avito_note_references(string $note): array {
+    preg_match_all('~(?<![\p{L}\p{N}])[0-9]{8,32}(?![\p{L}\p{N}])~u', $note, $numbers);
+    return $numbers[0];
+}
+
+function stock_guard_avito_manual_movement(PDO $db, string $art, string $channel, string $note): void {
+    if (!in_array(mb_strtolower($channel), ['авито','avito'], true) || $art === '') return;
+    $numbers = array_fill_keys(stock_avito_note_references($note), true);
+    if (!$numbers) return;
+    $query = $db->prepare("SELECT json_extract(data,'$.ref') AS ref, json_extract(data,'$.order') AS display_id
+        FROM docs WHERE collection='stockOrders'
+        AND json_extract(data,'$.platform')='avito' AND CAST(json_extract(data,'$.art') AS TEXT)=?
+        AND json_array_length(data,'$.partIds')>0");
+    $query->execute([$art]);
+    foreach ($query as $order) {
+        if (isset($numbers[(string)$order['ref']]) || isset($numbers[(string)$order['display_id']])) {
+            throw new DomainException('По этому артикулу уже связан штатный заказ Авито. Продолжите работу с ним.');
+        }
+    }
+}
+
+function stock_part_movement(PDO $db, string $action, array $request, string $actor): void {
+    $part = stock_movement_document($db, 'parts', $request['part'] ?? null);
+    $id = $request['part']['id'];
+    if ($action === 'return') {
+        stock_check_part($part, ['sold']);
+        $units = stock_movement_units($request['qty'] ?? warehouse_catalog_units($part));
+        [$id, $part] = stock_split_return($db, $id, $part, $units, $actor);
+        stock_begin_return($db, $id, $part, stock_movement_date($request['date'] ?? null), trim((string)($request['note'] ?? '')), $actor);
+        return;
+    }
+    if ($action === 'return-stock' || $action === 'return-defect') {
+        stock_inspect_return($db, $id, $part, $action === 'return-defect', $actor);
+        return;
+    }
+    if ($action === 'release') {
+        stock_check_part($part, ['reserved']);
+        stock_save_part($db, $id, $part, array_replace(stock_clear_sale($part), ['status' => stock_back_status($part)]), $actor);
+        return;
+    }
+    if ($action === 'writeoff') {
+        if (!in_array($part['status'] ?? '', ['stock', 'listed'], true)) throw new DomainException('Для списания освободите бронь или проверьте возврат.');
+        stock_change_units($db, $id, $part, 1, [
+            'status' => 'defect', 'writtenOffAt' => stock_movement_today(),
+            'defect' => trim(($part['defect'] ?? '') . '; ' . trim((string)($request['note'] ?? 'Брак')), '; '),
+        ], $actor);
+        return;
+    }
+    $sale = $action === 'sell';
+    stock_check_part($part, $sale ? ['stock', 'listed', 'reserved'] : ['stock', 'listed']);
+    $channel = trim((string)($request['channel'] ?? ''));
+    $note = trim((string)($request['note'] ?? ''));
+    stock_guard_avito_manual_movement($db, (string)($part['art'] ?? ''), $channel, $note);
+    $date = stock_movement_date($request['date'] ?? null);
+    $patch = [
+        'prevStatus' => stock_back_status($part),
+        'soldPrice' => stock_movement_amount($request['amount'] ?? null) / 100,
+        'channel' => $channel, 'saleNote' => $note,
+        'clientId' => stock_movement_client($db, $request, $part, $actor), 'dealId' => '',
+    ];
+    if ($sale) {
+        $patch += ['status' => 'sold', 'soldAt' => $date, 'reservedAt' => '', 'task' => '',
+            'saleCost' => stock_movement_amount($request['cost'] ?? null) / 100,
+            'pricePending' => !empty($request['pricePending']), 'account' => trim((string)($request['account'] ?? ''))];
+    } else {
+        $patch += ['status' => 'reserved', 'reservedAt' => $date];
+    }
+    stock_change_units($db, $id, $part, 1, $patch, $actor);
+}
+
+function stock_deal_release(PDO $db, string $dealId, string $id, array $part, bool $shipped, string $actor): void {
+    if (($part['status'] ?? '') !== 'reserved' || ($part['dealId'] ?? '') !== $dealId || !empty($part['stockOrderId'])) return;
+    if ($shipped || !empty($part['orderShipped'])) {
+        stock_begin_return($db, $id, $part, stock_movement_today(), 'Проверить получение после остановки отправленной сделки.', $actor);
+        return;
+    }
+    stock_save_part($db, $id, $part, array_replace(stock_clear_sale($part), ['status' => stock_back_status($part)]), $actor);
+}
+
+function stock_deal_movement(PDO $db, string $action, array $request, string $actor): void {
+    $deal = stock_movement_document($db, 'deals', $request['deal'] ?? null);
+    $dealId = $request['deal']['id'];
+    $stage = (string)($deal['stage'] ?? 'new');
+    $shipped = $stage === 'ship';
+    $ids = array_values(array_unique(array_map('strval', (array)($deal['partIds'] ?? []))));
+    $selected = (string)($request['part']['id'] ?? '');
+    $reserving = ['reserve', 'paid', 'ship'];
+    $date = stock_movement_date($request['date'] ?? null);
+    if ($action === 'deal-stage') {
+        $stage = (string)($request['stage'] ?? '');
+        if (!in_array($stage, ['new', 'talk', 'reserve', 'paid', 'ship', 'done', 'lost'], true)) {
+            throw new InvalidArgumentException('Неизвестный этап сделки.');
+        }
+    }
+    if ($action === 'deal-add' || $action === 'deal-remove') {
+        if (in_array($stage, ['done', 'lost'], true)) throw new DomainException('Сделка уже закрыта.');
+        $part = stock_movement_document($db, 'parts', $request['part'] ?? null);
+        if ($action === 'deal-add' && !in_array($selected, $ids, true)) {
+            stock_check_part($part, ['stock', 'listed']);
+            $ids[] = $selected;
+        }
+        if ($action === 'deal-remove' && in_array($selected, $ids, true)) {
+            stock_deal_release($db, $dealId, $selected, $part, $shipped, $actor);
+            $ids = array_values(array_diff($ids, [$selected]));
+        }
+    }
+    $parts = [];
+    foreach ($ids as $id) $parts[$id] = warehouse_catalog_document($db, 'parts', (string)$id);
+    if ($action === 'deal-stage' && (in_array($stage, $reserving, true) || $stage === 'done')) {
+        foreach ($request['positions'] ?? [] as $reference) stock_movement_document($db, 'parts', $reference);
+    }
+    if ($action === 'deal-delete') {
+        foreach ($parts as $id => $part) stock_deal_release($db, $dealId, (string)$id, $part, $shipped, $actor);
+        $db->prepare("DELETE FROM docs WHERE collection='deals' AND id=?")->execute([$dealId]);
+        stock_movement_log($db, 'deals', $dealId, (string)($deal['title'] ?? 'Сделка'), ['stage' => [$stage, 'Удалена']], $actor);
+        return;
+    }
+    if (in_array($stage, $reserving, true) || $stage === 'done') {
+        $open = [];
+        $alreadySold = 0;
+        foreach ($parts as $id => $part) {
+            if (($part['status'] ?? '') === 'sold' && ($part['dealId'] ?? '') === $dealId && $stage === 'done') {
+                $alreadySold += stock_movement_amount($part['soldPrice'] ?? null);
+                continue;
+            }
+            stock_check_part($part, ['stock', 'listed', 'reserved'], $dealId);
+            $open[$id] = $part;
+        }
+        $total = $stage === 'done' ? stock_movement_amount($request['amount'] ?? null) : 0;
+        if ($total < $alreadySold || ($parts && !$open && $total !== $alreadySold)) {
+            throw new DomainException('Итог должен учитывать уже записанные продажи этой сделки.');
+        }
+        $remaining = $total - $alreadySold;
+        $weights = array_map(static fn($part) => max(1, stock_movement_amount($part['price'] ?? null)), $open);
+        $weight = array_sum($weights);
+        foreach ($open as $id => $part) {
+            $id = (string)$id;
+            $patch = ['dealId' => $dealId, 'clientId' => $deal['clientId'] ?? '', 'channel' => $deal['channel'] ?? '',
+                'saleNote' => 'Сделка: ' . ($deal['title'] ?? ''), 'prevStatus' => stock_back_status($part)];
+            if ($stage === 'done') {
+                // Распределение в копейках. Последняя позиция получает остаток.
+                $share = $weight === $weights[$id] ? $remaining : (int)round($remaining * ($weights[$id] / $weight));
+                $weight -= $weights[$id];
+                $remaining -= $share;
+                $patch += ['status' => 'sold', 'soldAt' => $date, 'soldPrice' => $share / 100, 'saleCost' => $part['saleCost'] ?? '',
+                    'reservedAt' => '', 'account' => $deal['acc'] ?? '', 'pricePending' => false, 'task' => ''];
+                $units = ($part['status'] ?? '') === 'reserved' ? warehouse_catalog_units($part) : 1;
+            } else {
+                if (($part['status'] ?? '') === 'reserved') {
+                    if ($stage === 'ship' && empty($part['orderShipped'])) {
+                        stock_save_part($db, $id, $part, array_replace($part, ['orderShipped' => true]), $actor);
+                    }
+                    continue;
+                }
+                $patch += ['status' => 'reserved', 'reservedAt' => $date, 'soldPrice' => $part['price'] ?? '',
+                    'orderShipped' => $stage === 'ship'];
+                $units = 1;
+            }
+            $nextId = stock_change_units($db, $id, $part, $units, $patch, $actor);
+            $ids[array_search($id, $ids, true)] = $nextId;
+        }
+        if ($stage === 'done') $deal['amount'] = $total / 100;
+    } elseif ($action === 'deal-stage') {
+        foreach ($parts as $id => $part) stock_deal_release($db, $dealId, (string)$id, $part, $shipped, $actor);
+    }
+    $next = array_replace($deal, ['partIds' => $ids, 'stage' => $stage,
+        'closedAt' => in_array($stage, ['done', 'lost'], true) ? $date : '']);
+    if ($next !== $deal) {
+        stock_save_document($db, 'deals', $dealId, $next);
+        stock_movement_log($db, 'deals', $dealId, (string)($deal['title'] ?? 'Сделка'), [
+            'stage' => [$deal['stage'] ?? 'new', $stage], 'partIds' => [count($deal['partIds'] ?? []), count($ids)],
+        ], $actor);
+    }
+}
+
+function stock_part_cell(PDO $db, array $part): string {
+    return (string)(($part['location'] ?? '') ?: (warehouse_catalog_document($db, 'donors', (string)($part['donorId'] ?? ''))['place'] ?? ''));
+}
+
+function stock_move_articles(PDO $db, array $request, string $actor): void {
+    $destination = trim((string)($request['to'] ?? ''));
+    $source = $request['from'] ?? null;
+    $entries = $request['items'] ?? null;
+    if ($destination === '' || !is_array($entries) || !$entries ||
+        ($source !== null && !is_string($source))) throw new InvalidArgumentException('Укажите детали и ячейку назначения.');
+    foreach ($entries as $entry) {
+        $art = (string)($entry['art'] ?? '');
+        $units = stock_movement_units($entry['qty'] ?? null);
+        if ($art === '') throw new InvalidArgumentException('Укажите артикул детали.');
+        $matching = [];
+        $cells = [];
+        foreach (warehouse_catalog_article_rows($db, $art) as $id => $part) {
+            if (!in_array($part['status'] ?? '', ['stock', 'listed', 'reserved'], true) || !empty($part['orderShipped'])) continue;
+            $cell = stock_part_cell($db, $part);
+            if ($source !== null && $cell !== $source) continue;
+            $matching[$id] = $part;
+            $cells[$cell] = true;
+        }
+        if (count($cells) > 1) throw new DomainException('Артикул ' . $art . ' в нескольких ячейках. Выберите ячейку отправления.');
+        if ($units > array_sum(array_map('warehouse_catalog_units', $matching))) {
+            throw new DomainException('Артикул ' . $art . ': в выбранной ячейке недостаточно деталей.');
+        }
+        if (isset($cells[$destination])) continue;
+        uasort($matching, static fn($a, $b) => ($a['status'] === 'reserved') <=> ($b['status'] === 'reserved'));
+        foreach ($matching as $id => $part) {
+            $quantity = min($units, warehouse_catalog_units($part));
+            if ($quantity === 0) continue;
+            if (($part['status'] ?? '') === 'reserved' && $quantity < warehouse_catalog_units($part)) {
+                throw new DomainException('Забронированную складскую запись можно переместить целиком.');
+            }
+            $patch = ['location' => $destination];
+            if (!empty($part['placeId'])) $patch['placeId'] = '';
+            stock_change_units($db, (string)$id, $part, $quantity, $patch, $actor);
+            $units -= $quantity;
+            if ($units === 0) break;
+        }
+    }
+}
+
+function stock_inventory_writeoff(PDO $db, array $request, string $actor): void {
+    $entries = $request['items'] ?? null;
+    if (!is_array($entries) || !$entries) throw new InvalidArgumentException('Не выбраны недостающие детали.');
+    foreach ($entries as $entry) {
+        $part = stock_movement_document($db, 'parts', $entry['part'] ?? null);
+        $units = stock_movement_units($entry['qty'] ?? null);
+        if (!in_array($part['status'] ?? '', ['stock', 'listed'], true) ||
+            stock_part_cell($db, $part) !== ($entry['cell'] ?? null)) {
+            throw new DomainException('Остаток в ячейке изменился. Проверьте детали заново.');
+        }
+        $date = stock_movement_today();
+        stock_change_units($db, $entry['part']['id'], $part, $units, [
+            'status' => 'defect', 'writtenOffAt' => $date,
+            'defect' => trim(($part['defect'] ?? '') . '; Утеряна: не найдена при инвентаризации ' . $date, '; '),
+        ], $actor);
+    }
+}
+
+function stock_place_map(PDO $db): array {
+    $map = [];
+    $query = $db->query("SELECT id, data FROM docs WHERE collection='places'");
+    foreach ($query->fetchAll() as $row) {
+        $data = json_decode($row['data'], true, 16, JSON_THROW_ON_ERROR);
+        if (is_array($data)) $map[$row['id']] = $data;
+    }
+    return $map;
+}
+
+function stock_place_row(PDO $db, string $id): ?array {
+    if (!stock_photo_id($id)) return null;
+    $query = $db->prepare("SELECT data FROM docs WHERE collection='places' AND id=?");
+    $query->execute([$id]);
+    $raw = $query->fetchColumn();
+    $query->closeCursor();
+    if ($raw === false) return null;
+    $data = json_decode($raw, true, 16, JSON_THROW_ON_ERROR);
+    return is_array($data) ? $data : null;
+}
+
+function stock_place_photo_file(string $id): string {
+    return data_root() . '/stock-data/photos/places/' . $id . '.jpg';
+}
+
+function stock_place_text(mixed $value, int $limit, string $label, bool $required): string {
+    $text = trim((string)($value ?? ''));
+    if (preg_match('/[\x00-\x1F]/', $text) || mb_strlen($text) > $limit || ($required && $text === '')) {
+        throw new InvalidArgumentException($label);
+    }
+    return preg_replace('/\s+/u', ' ', $text) ?? $text;
+}
+
+function stock_place_next_code(array $map, string $kind, string $parentId): string {
+    $prefix = ['rack' => 'R', 'shelf' => 'S', 'box' => 'B', 'compartment' => 'C'][$kind];
+    $max = 0;
+    foreach ($map as $row) {
+        if (($row['kind'] ?? '') !== $kind) continue;
+        if (in_array($kind, ['shelf', 'compartment'], true) && (string)($row['parentId'] ?? '') !== $parentId) continue;
+        if (preg_match('/^' . $prefix . '0*([1-9][0-9]*)$/', (string)($row['code'] ?? ''), $match)) {
+            $max = max($max, (int)$match[1]);
+        }
+    }
+    $number = $max + 1;
+    return $kind === 'box' ? $prefix . str_pad((string)$number, 3, '0', STR_PAD_LEFT) : $prefix . $number;
+}
+
+function stock_place_code_ok(string $kind, string $code): bool {
+    return match ($kind) {
+        'rack' => preg_match('/^R[1-9][0-9]{0,3}$/D', $code) === 1,
+        'shelf' => preg_match('/^S[1-9][0-9]{0,3}$/D', $code) === 1,
+        'box' => preg_match('/^B(?!0+$)[0-9]{3,6}$/D', $code) === 1,
+        'compartment' => preg_match('/^C[1-9][0-9]{0,3}$/D', $code) === 1,
+        default => false,
+    };
+}
+
+function stock_place_label(PDO $db, string $id): string {
+    $codes = [];
+    $guard = 0;
+    while ($id !== '' && $guard++ < 6) {
+        $place = stock_place_row($db, $id);
+        if (!$place || !is_string($place['code'] ?? null)) break;
+        array_unshift($codes, $place['code']);
+        $id = (string)($place['parentId'] ?? '');
+    }
+    return implode('-', $codes);
+}
+
+function stock_place_prepare(PDO $db, string $id, array $before, array $after): array {
+    $kind = (string)($after['kind'] ?? '');
+    if (!in_array($kind, ['rack', 'shelf', 'box', 'compartment'], true)) {
+        throw new InvalidArgumentException('Укажите стеллаж, полку, коробку или отсек.');
+    }
+    $exists = isset($before['kind']);
+    if ($exists && $before['kind'] !== $kind) throw new DomainException('Вид места хранения не меняется.');
+    $parentId = trim((string)($after['parentId'] ?? ''));
+    if ($parentId !== '' && !stock_photo_id($parentId)) throw new InvalidArgumentException('Некорректное место хранения.');
+    if ($exists && in_array($kind, ['shelf', 'box', 'compartment'], true) && $parentId !== (string)($before['parentId'] ?? '')) {
+        throw new DomainException('Коробку и полку переносят отдельной складской операцией. Код при этом не меняется.');
+    }
+    if ($kind === 'rack') $parentId = '';
+    $map = stock_place_map($db);
+    unset($map[$id]);
+    $parent = $parentId === '' ? null : ($map[$parentId] ?? stock_place_row($db, $parentId));
+    $expected = ['shelf' => 'rack', 'box' => 'shelf', 'compartment' => 'box'][$kind] ?? '';
+    if ($kind === 'box' && $parentId === '') $parent = null;
+    elseif ($expected !== '' && (($parent['kind'] ?? '') !== $expected)) {
+        throw new InvalidArgumentException('Место хранения собрано не по порядку: стеллаж, полка, коробка, отсек.');
+    }
+    $code = trim((string)($after['code'] ?? ''));
+    if ($exists) $code = (string)$before['code'];
+    elseif ($code === '') $code = stock_place_next_code($map, $kind, $parentId);
+    if (!stock_place_code_ok($kind, $code)) throw new InvalidArgumentException('Некорректный постоянный код места.');
+    foreach ($map as $row) {
+        if (($row['kind'] ?? '') !== $kind || (string)($row['code'] ?? '') !== $code) continue;
+        if (in_array($kind, ['shelf', 'compartment'], true) && (string)($row['parentId'] ?? '') !== $parentId) continue;
+        throw new DomainException('Код ' . $code . ' уже занят.');
+    }
+    if (!$exists) {
+        $count = 0;
+        foreach ($map as $row) {
+            if (($row['kind'] ?? '') !== $kind) continue;
+            if (in_array($kind, ['shelf', 'compartment'], true) && (string)($row['parentId'] ?? '') !== $parentId) continue;
+            $count++;
+        }
+        $limit = ['rack' => 30, 'shelf' => 40, 'box' => 4000, 'compartment' => 100][$kind];
+        if ($count >= $limit) throw new DomainException('Для этого уровня адресов достигнут предел ' . $limit . '.');
+    }
+    return [
+        'kind' => $kind,
+        'title' => stock_place_text($after['title'] ?? '', 80, 'Укажите название до 80 знаков.', true),
+        'code' => $code,
+        'parentId' => $parentId,
+        'note' => stock_place_text($after['note'] ?? ($before['note'] ?? ''), 200, 'Заметка места слишком длинная.', false),
+        'photo' => $exists ? (string)($before['photo'] ?? '') : '',
+        'createdAt' => $exists ? (string)($before['createdAt'] ?? gmdate('Y-m-d\TH:i:s\Z')) : gmdate('Y-m-d\TH:i:s\Z'),
+    ];
+}
+
+function stock_place_assert_free(PDO $db, string $id): void {
+    foreach (['stock_revision_batches'=>"json_extract(data,'$.box')",'stock_revision_units'=>'box'] as $table=>$field) {
+        if (!warehouse_catalog_has_table($db,$table)) continue;
+        $check = $db->prepare("SELECT 1 FROM $table WHERE $field=? LIMIT 1");
+        $check->execute([$id]);
+        if ($check->fetchColumn()) throw new DomainException('Коробка закреплена за ведомостью. Сохраните её постоянный QR.');
+    }
+    $child = $db->prepare("SELECT 1 FROM docs WHERE collection='places' AND json_extract(data,'$.parentId')=? LIMIT 1");
+    $child->execute([$id]);
+    if ($child->fetchColumn()) throw new DomainException('Сначала уберите вложенные полки, коробки или отсеки.');
+    $child->closeCursor();
+    $part = $db->prepare("SELECT 1 FROM docs WHERE collection='parts' AND json_extract(data,'$.placeId')=? LIMIT 1");
+    $part->execute([$id]);
+    if ($part->fetchColumn()) throw new DomainException('В этом месте лежат детали. Сначала переложите их.');
+    $part->closeCursor();
+}
+
+function stock_place_bind_part(PDO $db, array $after): array {
+    if (!$after) return $after;
+    $placeId = $after['placeId'] ?? '';
+    if ($placeId === '' || $placeId === null) {
+        unset($after['placeId']);
+        return $after;
+    }
+    if (!is_string($placeId) || !stock_photo_id($placeId)) throw new InvalidArgumentException('Некорректное место детали.');
+    $place = stock_place_row($db, $placeId);
+    if (!$place || !in_array($place['kind'] ?? '', ['box', 'compartment'], true)) {
+        throw new InvalidArgumentException('Деталь кладётся в коробку или отсек.');
+    }
+    $after['placeId'] = $placeId;
+    $after['location'] = stock_place_label($db, $placeId);
+    return $after;
+}
+
+function stock_place_refresh_locations(PDO $db, string $boxId, string $actor): void {
+    $ids = [$boxId => true];
+    $children = $db->prepare("SELECT id FROM docs WHERE collection='places' AND json_extract(data,'$.parentId')=?");
+    $children->execute([$boxId]);
+    foreach ($children->fetchAll(PDO::FETCH_COLUMN) as $id) $ids[(string)$id] = true;
+    $children->closeCursor();
+    $parts = $db->prepare("SELECT id, data FROM docs WHERE collection='parts' AND json_extract(data,'$.placeId')=?");
+    foreach (array_keys($ids) as $placeId) {
+        $label = stock_place_label($db, $placeId);
+        $parts->execute([$placeId]);
+        foreach ($parts->fetchAll() as $row) {
+            $part = json_decode($row['data'], true, 64, JSON_THROW_ON_ERROR);
+            if (!is_array($part) || (string)($part['location'] ?? '') === $label) continue;
+            $next = $part;
+            $next['location'] = $label;
+            stock_save_part($db, $row['id'], $part, $next, $actor);
+        }
+        $parts->closeCursor();
+    }
+}
+
+function stock_place_move_box(PDO $db, array $request, string $actor): void {
+    $boxId = $request['box'] ?? '';
+    $shelfId = $request['shelf'] ?? '';
+    if (!is_string($boxId) || !stock_photo_id($boxId) || !is_string($shelfId) ||
+        ($shelfId !== '' && !stock_photo_id($shelfId))) {
+        throw new InvalidArgumentException('Укажите коробку и полку.');
+    }
+    $box = stock_place_row($db, $boxId);
+    if (!$box || ($box['kind'] ?? '') !== 'box') throw new InvalidArgumentException('Коробка не найдена.');
+    if ($shelfId !== '') {
+        $shelf = stock_place_row($db, $shelfId);
+        if (!$shelf || ($shelf['kind'] ?? '') !== 'shelf') throw new InvalidArgumentException('Полка не найдена.');
+    }
+    $previousShelf = (string)($box['parentId'] ?? '');
+    if ($previousShelf === $shelfId) return;
+    $box['parentId'] = $shelfId;
+    stock_save_document($db, 'places', $boxId, $box);
+    stock_movement_log($db, 'places', $boxId, trim($box['code'] . ' ' . $box['title']), [
+        'parentId' => [$previousShelf, $shelfId],
+    ], $actor);
+    stock_place_refresh_locations($db, $boxId, $actor);
+}
+
+function stock_place_save_photo(PDO $db, string $id, string $bytes): void {
+    if (!stock_place_row($db, $id)) throw new InvalidArgumentException('Место хранения не найдено.');
+    $info = strlen($bytes) > 4 ? @getimagesizefromstring($bytes) : false;
+    if (!$info || $info[2] !== IMAGETYPE_JPEG || min($info[0], $info[1]) < 1 || max($info[0], $info[1]) > 1600 || !str_ends_with($bytes, "\xff\xd9")) {
+        throw new InvalidArgumentException('Не удалось прочитать JPG размером до 1600 пикселей.');
+    }
+    $dir = data_root() . '/stock-data/photos/places';
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) throw new RuntimeException('Хранилище фото недоступно.');
+    $file = stock_place_photo_file($id);
+    $temp = tempnam($dir, 'place-');
+    if ($temp === false || file_put_contents($temp, $bytes) !== strlen($bytes) || (!@rename($temp, $file) && !is_file($file))) {
+        if (is_string($temp) && is_file($temp)) @unlink($temp);
+        throw new RuntimeException('Не удалось сохранить фото места.');
+    }
+    if (is_file($temp)) @unlink($temp);
+    $place = stock_place_row($db, $id);
+    $place['photo'] = '1';
+    stock_save_document($db, 'places', $id, $place);
+}
+
+function stock_place_remove_photo(PDO $db, string $id): void {
+    $file = stock_place_photo_file($id);
+    if (is_file($file) && !@unlink($file) && is_file($file)) throw new RuntimeException('Не удалось убрать фото места.');
+    $place = stock_place_row($db, $id);
+    if ($place && ($place['photo'] ?? '') !== '') {
+        $place['photo'] = '';
+        stock_save_document($db, 'places', $id, $place);
+    }
+}
+
+function stock_guard_finished_place(array $before, array $after): void {
+    if (($before['status'] ?? '') !== 'sold' && empty($before['orderShipped'])) return;
+    $beforePlace = (string)($before['placeId'] ?? '');
+    $afterPlace = (string)($after['placeId'] ?? '');
+    $placeChanged = $beforePlace !== $afterPlace;
+    $legacyCellChanged = $beforePlace === '' && (string)($before['location'] ?? '') !== (string)($after['location'] ?? '');
+    if ($placeChanged || $legacyCellChanged) {
+        throw new DomainException('Проданную или уже отгруженную деталь перемещать нельзя.');
+    }
+}
+
+function stock_money_cents(mixed $value): ?int {
+    if (!is_numeric($value) || !is_finite((float)$value)) return null;
+    return (int)round((float)$value * 100);
+}
+
+function stock_distribute_cents(int $total, int $count): array {
+    if ($count < 1) throw new InvalidArgumentException('Нет частей для суммы.');
+    $base = intdiv($total, $count);
+    $shares = array_fill(0, $count, $base);
+    $remainder = $total - $base * $count;
+    $step = $remainder < 0 ? -1 : 1;
+    for ($index = 0, $left = abs($remainder); $index < $left; $index++) $shares[$index] += $step;
+    return $shares;
+}
+
+function stock_split_row_money(array $part, int $quantity): array {
+    $pieces = [];
+    for ($index = 0; $index < $quantity; $index++) $pieces[$index] = $part;
+    foreach (['soldPrice', 'saleCost'] as $field) {
+        $cents = stock_money_cents($part[$field] ?? null);
+        if ($cents === null) continue;
+        foreach (stock_distribute_cents($cents, $quantity) as $index => $share) $pieces[$index][$field] = $share / 100;
+    }
+    foreach ($part['adj'] ?? [] as $adjustmentIndex => $adjustment) {
+        if (!is_array($adjustment)) continue;
+        $cents = stock_money_cents($adjustment['amount'] ?? null);
+        if ($cents === null) continue;
+        foreach (stock_distribute_cents($cents, $quantity) as $index => $share) {
+            $pieces[$index]['adj'][$adjustmentIndex]['amount'] = $share / 100;
+        }
+    }
+    return $pieces;
+}
+
+function stock_label_units(PDO $db, array $request, string $actor): void {
+    $part = stock_movement_document($db, 'parts', $request['part'] ?? null);
+    $id = (string)$request['part']['id'];
+    if (!in_array($part['status'] ?? '', ['stock', 'listed', 'reserved'], true) || !empty($part['orderShipped'])) {
+        throw new DomainException('Этикетка единицы доступна для свободной или забронированной строки.');
+    }
+    $quantity = warehouse_catalog_units($part);
+    if ($quantity < 1) throw new DomainException('В строке нет штук для этикетки.');
+    if ($quantity === 1) return;
+    if ($quantity > 100) throw new DomainException('В одной строке слишком много штук для отдельных этикеток.');
+    $art = (string)($part['art'] ?? '');
+    $beforeQuantity = $art === '' ? null : warehouse_catalog_article_quantity($db, $art);
+    $syncRevision = '';
+    if ($art !== '' && warehouse_catalog_has_table($db, 'stock_sync')) {
+        $query = $db->prepare('SELECT revision FROM stock_sync WHERE art=?');
+        $query->execute([$art]);
+        $syncRevision = (string)$query->fetchColumn();
+        $query->closeCursor();
+    }
+    $catalogRevision = warehouse_catalog_revision($db);
+    $pieces = stock_split_row_money($part, $quantity);
+    $original = $pieces[0];
+    $original['qty'] = 1;
+    $original['labelOf'] = $part['labelOf'] ?? $id;
+    stock_save_part($db, $id, $part, $original, $actor);
+    $created = [];
+    for ($index = 1; $index < $quantity; $index++) {
+        $split = 'unit-' . bin2hex(random_bytes(12));
+        $copy = $pieces[$index];
+        $copy['qty'] = 1;
+        $copy['labelOf'] = $original['labelOf'];
+        $copy['splitFrom'] = $part['splitFrom'] ?? $id;
+        unset($copy['publicationRegistration'], $copy['alsoIn']);
+        stock_save_part($db, $split, [], $copy, $actor);
+        $created[] = $split;
+    }
+    $orderId = (string)($part['stockOrderId'] ?? '');
+    if ($orderId !== '' && $created) {
+        $order = warehouse_catalog_document($db, 'stockOrders', $orderId);
+        if ($order) {
+            $order['partIds'] = array_values(array_unique([...array_map('strval', (array)($order['partIds'] ?? [])), ...$created]));
+            stock_save_document($db, 'stockOrders', $orderId, $order);
+        }
+    }
+    $dealId = (string)($part['dealId'] ?? '');
+    if ($dealId !== '' && $created) {
+        $deal = warehouse_catalog_document($db, 'deals', $dealId);
+        $ids = array_map('strval', (array)($deal['partIds'] ?? []));
+        if ($deal && in_array($id, $ids, true)) {
+            $deal['partIds'] = array_values(array_unique([...$ids, ...$created]));
+            stock_save_document($db, 'deals', $dealId, $deal);
+        }
+    }
+    if ($beforeQuantity !== null && warehouse_catalog_article_quantity($db, $art) === $beforeQuantity) {
+        if ($syncRevision !== '') $db->prepare('UPDATE stock_sync SET revision=? WHERE art=?')->execute([$syncRevision, $art]);
+        if ($catalogRevision !== '') $db->prepare('UPDATE warehouse_catalog_revision SET revision=? WHERE id=1')->execute([$catalogRevision]);
+    }
+}
+
+function stock_execute_movement(array $request, string $actor = 'owner'): void {
+    $key = $request['key'] ?? null;
+    if (!is_string($key) || !preg_match('/^[a-f0-9-]{32,36}$/D', $key)) throw new InvalidArgumentException('Неверный номер операции.');
+    $action = (string)($request['action'] ?? '');
+    $signature = hash('sha256', json_encode($request, JSON_THROW_ON_ERROR));
+    $db = stock_db();
+    stock_transaction($db, static function () use ($db, $request, $actor, $key, $action, $signature): void {
+        $db->exec('CREATE TABLE IF NOT EXISTS stock_commands (id TEXT PRIMARY KEY, signature TEXT NOT NULL)');
+        $query = $db->prepare('SELECT signature FROM stock_commands WHERE id=?');
+        $query->execute([$key]);
+        $previous = $query->fetchColumn();
+        $query->closeCursor();
+        if ($previous !== false) {
+            if (!hash_equals($previous, $signature)) throw new DomainException('Для этой операции уже сохранены другие данные.');
+            return;
+        }
+        match ($action) {
+            'reserve', 'sell', 'release', 'writeoff', 'return', 'return-stock', 'return-defect' => stock_part_movement($db, $action, $request, $actor),
+            'deal-stage', 'deal-add', 'deal-remove', 'deal-delete' => stock_deal_movement($db, $action, $request, $actor),
+            'move' => stock_move_articles($db, $request, $actor),
+            'place-box' => stock_place_move_box($db, $request, $actor),
+            'label-units' => stock_label_units($db, $request, $actor),
+            'inventory-writeoff' => stock_inventory_writeoff($db, $request, $actor),
+            'refund' => stock_refund($db, $request),
+            default => throw new InvalidArgumentException('Неизвестная складская операция.'),
+        };
+        $db->prepare('INSERT INTO stock_commands (id,signature) VALUES (?,?)')->execute([$key, $signature]);
+    });
+}

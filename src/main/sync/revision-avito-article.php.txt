@@ -1,0 +1,114 @@
+<?php
+declare(strict_types=1);
+
+/** null = no label, '' = ambiguous. Only an absent label allows the autoload fallback. */
+function revision_avito_description_art(mixed $description): ?string {
+    if ($description===null || $description==='') return null;
+    if (!is_string($description) || !mb_check_encoding($description,'UTF-8')) return '';
+    // avito_ad emits paragraphs and line breaks. Never mine attributes, comments or scripts.
+    $text=preg_replace('~</?(?:p|br|div|ul|ol|li)\s*/?>~i',"\n",$description);
+    $text=preg_replace('~</?(?:b|strong|i|em|u|span)\s*>~i','',$text);
+    if (str_contains($text,'<') || str_contains($text,'>')) return '';
+    $text=html_entity_decode($text,ENT_QUOTES|ENT_HTML5,'UTF-8');
+    $text=preg_replace('~\R~u',"\n",$text);
+    $count=preg_match_all('~\b(?:артикул\pL*|арт\.|арт(?=\h*[:№0-9]))~iu',$text);
+    if ($count===0) return null;
+    $line='~^\h*(?:артикул(?:\h+продавца)?|арт\.?)\h*[:№]\h*([0-9]{1,12})\h*\.?\h*$~imu';
+    if ($count!==1 || !preg_match($line,$text,$match,PREG_OFFSET_CAPTURE)) return '';
+    // A numeric list can continue in a second paragraph without repeating the label.
+    $tail=substr($text,$match[0][1]+strlen($match[0][0]));
+    if (preg_match('~\A\s*(?:[№#•/,;+-]|или|и)?\h*[0-9]+\h*(?:$|[/,;])~imu',$tail)) return '';
+    return $match[1][0];
+}
+
+function revision_avito_get(string $path): array {
+    [$code,$body]=avito('GET',$path,null,6);
+    if ($code!==200 || !is_array($body) || !empty($body['error']) || !empty($body['errors']) ||
+        in_array($body['status']??null,['ERROR','error'],true) || (array_key_exists('success',$body) && $body['success']!==true)) {
+        throw new RuntimeException('Авито не подтвердило результат запроса.');
+    }
+    return $body;
+}
+
+/** Seller feed IDs can have leading zeros. Account and listing IDs cannot. */
+function revision_avito_id(mixed $value): string {
+    if ((!is_string($value) && !is_int($value)) || (int)$value<1 || (string)(int)$value!==(string)$value) {
+        throw new DomainException('Авито не подтвердило корректный ID кабинета или объявления.');
+    }
+    return (string)$value;
+}
+
+function revision_avito_account_fields(array $record,string $account=''): string {
+    foreach (['user_id','account_id','owner_id'] as $field) {
+        if (!array_key_exists($field,$record)) continue;
+        $id=revision_avito_id($record[$field]);
+        if ($account!=='' && $account!==$id) throw new DomainException('Объявление принадлежит другому кабинету Авито.');
+        $account=$id;
+    }
+    return $account;
+}
+
+/** Return the actual pair from a complete, single-ID lookup, never the lookup key alone. */
+function revision_avito_pair(string $feedId): array {
+    if (!preg_match('~^[0-9]+$~D',$feedId)) throw new DomainException('Некорректный ID автозагрузки Авито.');
+    $reply=revision_avito_get('/autoload/v2/items/avito_ids?query='.$feedId);
+    $items=$reply['items']??null;
+    if (!is_array($items) || !array_is_list($items) || !empty($reply['has_more']) || !empty($reply['has_next']) ||
+        !empty($reply['hasMore']) || ($reply['status']??'OK')!=='OK') {
+        throw new RuntimeException('Авито не подтвердило полную выборку привязок автозагрузки.');
+    }
+    if (!$items) return [];
+    $row=$items[0];
+    $ad=$row['ad_id']??null;
+    if (count($items)!==1 || (!is_string($ad) && !is_int($ad)) || (string)$ad!==$feedId ||
+        !empty($row['error']) || !empty($row['errors']) || (array_key_exists('success',$row) && $row['success']!==true)) {
+        throw new DomainException('Неоднозначная привязка объявления Авито.');
+    }
+    $pair=['ad_id'=>(string)$ad,'avito_id'=>revision_avito_id($row['avito_id']??null)];
+    $account=revision_avito_account_fields($row,revision_avito_account_fields($reply));
+    if ($account!=='') $pair['account']=$account;
+    return $pair;
+}
+
+/** Some account-scoped detail responses contain a permalink but no separate id field. */
+function revision_avito_listing_id(array $card): string {
+    $ids=[];
+    foreach (['id','item_id','avito_id'] as $field) {
+        if (array_key_exists($field,$card)) $ids[]=revision_avito_id($card[$field]);
+    }
+    if (isset($card['url']) && $card['url']!=='') {
+        $url=$card['url'];
+        $parts=is_string($url)?parse_url($url):false;
+        if (($parts['scheme']??'')!=='https' || !in_array(strtolower($parts['host']??''),['avito.invalid','www-avito-ru.invalid'],true) ||
+            isset($parts['user']) || isset($parts['port']) || preg_match('~[\x00-\x20\x7f\\\\]~',$url) ||
+            !preg_match('~[/_]([1-9][0-9]*)/?$~D',$parts['path']??'',$match)) {
+            throw new DomainException('Ссылка Авито не подтверждает ID объявления.');
+        }
+        $ids[]=revision_avito_id($match[1]);
+    }
+    if (count(array_unique($ids))!==1) throw new DomainException('Не подтверждён единственный ID объявления Авито.');
+    return $ids[0];
+}
+
+/** The access token identifies self. The configured OAuth client ID is not a seller account ID. */
+function revision_avito_card(string $id,array $pair,string $art): array {
+    revision_avito_id($id);
+    if ($pair && ($pair['avito_id']??null)!==$id) throw new DomainException('Авито связало выгрузку с другим объявлением.');
+    $owner=revision_avito_get('/core/v1/accounts/self');
+    $account=revision_avito_account_fields($owner,revision_avito_id($owner['id']??null));
+    if (($pair['account']??$account)!==$account) throw new DomainException('Привязка автозагрузки относится к другому кабинету Авито.');
+    $card=revision_avito_get("/core/v1/accounts/$account/items/$id/");
+    if (!in_array($card['status']??null,['active','old','removed','blocked','rejected'],true)) {
+        throw new RuntimeException('Статус Авито недоступен.');
+    }
+    revision_avito_account_fields($card,$account);
+    $actual=revision_avito_listing_id($card);
+    if ($actual!==$id) throw new DomainException('Кабинет вернул другое объявление Авито.');
+    $observed=revision_avito_description_art($card['description']??null);
+    $origin=match($observed){null=>'none',''=>'ambiguous',default=>'description'};
+    if ($observed===null && ($pair['ad_id']??null)===$art) {
+        $observed=$pair['ad_id'];
+        $origin='autoload';
+    }
+    return [$card,['id'=>$actual,'account'=>$account,'art'=>$observed??'','artOrigin'=>$origin]];
+}

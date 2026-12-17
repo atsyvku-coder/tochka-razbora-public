@@ -1,0 +1,237 @@
+<?php
+declare(strict_types=1);
+
+const REVISION_REVIEW_FIELDS=['title','description','pn','attributes','compatibility','seo'];
+
+function revision_review_schema(PDO $db): void {
+    $db->exec("CREATE TABLE IF NOT EXISTS revision_publication_drafts (
+        batch TEXT PRIMARY KEY, rows_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS revision_publication_history (
+        id INTEGER PRIMARY KEY, batch TEXT NOT NULL, art TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL,
+        reason TEXT NOT NULL, mode TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS revision_history_art ON revision_publication_history(art,id);
+    CREATE INDEX IF NOT EXISTS revision_history_batch ON revision_publication_history(batch,mode,art)");
+}
+
+function revision_review_draft(PDO $db,string $batch): array {
+    $query=$db->prepare('SELECT rows_json FROM revision_publication_drafts WHERE batch=?');
+    $query->execute([$batch]);
+    $raw=$query->fetchColumn();
+    return $raw===false?[]:json_decode($raw,true,40,JSON_THROW_ON_ERROR);
+}
+
+function revision_review_attach(PDO $db,array &$b): void {
+    $b['reviewDraft']=revision_review_draft($db,$b['id']);
+    $query=$db->prepare("SELECT DISTINCT art FROM revision_publication_history WHERE batch=? AND mode='erp' ORDER BY art");
+    $query->execute([$b['id']]);
+    $b['reviewDone']=array_map('strval',$query->fetchAll(PDO::FETCH_COLUMN));
+    $photos=[];
+    if (function_exists('revision_exchange_snapshot')) {
+        foreach ($b['articles'] as $art) {
+            $files=revision_exchange_snapshot($db,$b['id'],(string)$b['sourceVersion'],$art);
+            if ($files===null) continue;
+            $photos[$art]=array_values(array_filter($files,static fn($file)=>
+                is_string($file) && preg_match('/^[0-9a-f]{64}\.(?:jpg|png|webp)$/D',$file)));
+        }
+    }
+    $b['reviewPhotos']=array_is_list($photos)?(object)$photos:$photos;
+}
+
+function revision_review_history(PDO $db,string $art): array {
+    if (!preg_match('/^[0-9]{1,12}$/D',$art)) throw new InvalidArgumentException('Проверьте артикул для истории.');
+    $query=$db->prepare('SELECT at,actor,reason,batch,before_json,after_json FROM revision_publication_history WHERE art=? ORDER BY id DESC');
+    $query->execute([$art]);
+    $events=[];
+    while ($record=$query->fetch(PDO::FETCH_ASSOC)) {
+        $record['before']=json_decode($record['before_json'],true,40,JSON_THROW_ON_ERROR);
+        $record['after']=json_decode($record['after_json'],true,40,JSON_THROW_ON_ERROR);
+        unset($record['before_json'],$record['after_json']);
+        $events[]=$record;
+    }
+    return $events;
+}
+
+// Only field overrides are client data. The proposal and current ERP document are server snapshots.
+function revision_review_edit(mixed $edit,string $art): array {
+    if (!is_array($edit) || array_diff(array_keys($edit),[...REVISION_REVIEW_FIELDS,'prices'])) {
+        throw new InvalidArgumentException('Проверьте поля исправлений артикула '.$art.'.');
+    }
+    foreach ($edit as $key=>$value) {
+        if ($value===null || (in_array($key,['attributes','seo','compatibility','prices'],true) && !is_array($value))) {
+            throw new InvalidArgumentException('Проверьте формат исправлений артикула '.$art.'.');
+        }
+    }
+    $seo=$edit['seo']??[];
+    if (array_diff(array_keys($seo),['title','description']) || in_array(null,$seo,true)) {
+        throw new InvalidArgumentException('Проверьте поля SEO артикула '.$art.'.');
+    }
+    foreach ($edit['compatibility']??[] as $pair) {
+        if (!is_array($pair) || array_diff(array_keys($pair),['model','source'])) {
+            throw new InvalidArgumentException('Проверьте поля совместимости артикула '.$art.'.');
+        }
+    }
+    // Empty overrides suppress an AI suggestion. They never clear the stored value.
+    $title=revision_publication_text($edit['title']??'',500,'Название');
+    $parsed=revision_publication_content(['art'=>$art,'title'=>$title===''?'—':$title]+$edit,false);
+    $parsed['title']=$title;
+    $parsed['seo']=array_intersect_key($parsed['seo'],$seo);
+    return array_intersect_key($parsed,$edit);
+}
+
+function revision_review_rows(array $b,mixed $rows): array {
+    $suggestions=array_column($b['proposal'],null,'art');
+    if (!is_array($rows) || !array_is_list($rows) || count($rows)>count($suggestions)) {
+        throw new InvalidArgumentException('Проверьте состав черновика.');
+    }
+    $result=[];
+    foreach ($rows as $item) {
+        if (!is_array($item) || array_diff(array_keys($item),['art','guard','selected','review','comment','fields','edit'])) {
+            throw new InvalidArgumentException('Проверьте состав строки черновика.');
+        }
+        $art=$item['art']??null;
+        if (!is_string($art) || !isset($suggestions[$art]) || isset($result[$art])) {
+            throw new DomainException('Лишний, неизвестный или повторный артикул черновика.');
+        }
+        $guard=$item['guard']??null;
+        $selected=$item['selected']??null;
+        $review=$item['review']??null;
+        $fields=$item['fields']??null;
+        if (!is_string($guard) || strlen($guard)>128 || !is_bool($selected) || !is_bool($review) ||
+            !is_array($fields) || !array_is_list($fields) || count($fields)>count(REVISION_REVIEW_FIELDS)) {
+            throw new InvalidArgumentException('Проверьте выбор полей для артикула '.$art.'.');
+        }
+        $seen=[];
+        foreach ($fields as $field) {
+            if (!in_array($field,REVISION_REVIEW_FIELDS,true) || isset($seen[$field])) {
+                throw new InvalidArgumentException('Лишнее или повторное поле артикула '.$art.'.');
+            }
+            $seen[$field]=true;
+        }
+        $comment=revision_publication_text($item['comment']??null,2000,'Комментарий');
+        $edit=revision_review_edit($item['edit']??null,$art);
+        $result[$art]=compact('art','guard','selected','review','comment','fields','edit');
+    }
+    return $result;
+}
+
+function revision_review_check_live(array $row,array $source,array $live): void {
+    $art=$row['art'];
+    if (!$live || $row['guard']==='' || !hash_equals((string)($live['guard']??''),$row['guard']) ||
+        ($live['art']??null)!==$art || !empty($live['displaced']) || empty($live['unitIds']) ||
+        count($live['unitIds'])!==($live['checked']??0)) {
+        throw new DomainException('Изменились данные или размещение артикула '.$art.'. Обновите ведомость и повторите сверку.');
+    }
+    revision_publication_check_units($source,$live,false);
+    $units=$source['unitIds'];
+    $current=$live['unitIds'];
+    sort($units,SORT_STRING);
+    sort($current,SORT_STRING);
+    if ($units!==$current) throw new DomainException('Изменился состав экземпляров артикула '.$art.'.');
+    foreach (['address','boxCode','checked','free','physical','held','reserved','bindingIds'] as $key) {
+        if (array_key_exists($key,$source) && $source[$key]!==($live[$key]??null)) {
+            throw new DomainException('Изменились данные склада для артикула '.$art.'. Сформируйте новое задание.');
+        }
+    }
+}
+
+function revision_review_change(array $row,array $proposal,array $live,string $mode): ?array {
+    $art=$row['art'];
+    $current=$live['erp'];
+    $candidate=array_replace($proposal,$row['edit']);
+    $before=$after=[];
+    foreach ($mode==='prices'?['prices']:$row['fields'] as $key) {
+        $value=$candidate[$key]??null;
+        if ($value===null || $value==='' || $value===[]) continue;
+        $old=$current[$key]??(is_array($value)?[]:'');
+        if ($key==='prices') {
+            // Validate only the explicit price set, without activating any channel.
+            $value=revision_publication_content(['art'=>$art,'title'=>$proposal['title'],
+                'prices'=>$value,'channels'=>array_keys($value)],true)['prices'];
+        }
+        if (in_array($key,['attributes','seo','prices'],true)) {
+            foreach ($value as $name=>$field) {
+                if ($field==='' || ($old[$name]??null)===$field) continue;
+                $before[$key][$name]=$old[$name]??null;
+                $after[$key][$name]=$field;
+            }
+            continue;
+        }
+        if ($key==='compatibility') {
+            $merged=$old;
+            foreach ($value as $pair) if (!in_array($pair,$merged,true)) $merged[]=$pair;
+            $value=$merged;
+        }
+        if ($old===$value) continue;
+        $before[$key]=$old;
+        $after[$key]=$value;
+    }
+    return $after?compact('art','before','after'):null;
+}
+
+function revision_review_operation(PDO $db,array $b,array $input): array {
+    revision_publication_expect($b,$input,['proposed','approved']);
+    $action=$input['action']??'';
+    $mode=$input['mode']??null;
+    if (($input['id']??null)!==$b['id'] || !in_array($action,['review-save','review-preview','review-apply'],true) ||
+        !in_array($mode,['erp','prices'],true) || array_diff(array_keys($input),['action','id','version','rows','mode','reason','token'])) {
+        throw new InvalidArgumentException('Проверьте параметры согласования.');
+    }
+    $reason=revision_publication_text($input['reason']??null,2000,'Причина изменения');
+    if ($reason==='') $reason=$mode==='prices'?'Согласование цен ERP':'Согласование данных ERP';
+    $rows=revision_review_rows($b,$input['rows']??null);
+    $selected=array_filter($rows,static fn($row)=>$row['selected'] && !$row['review']);
+    if ($selected) {
+        $sources=array_column($b['sourceRows'],null,'art');
+        $inventory=revision_publication_inventory($db,$b['box']);
+        foreach ($selected as $art=>$row) revision_review_check_live($row,$sources[$art],$inventory[$art]??[]);
+    }
+    if ($action!=='review-save') {
+        $proposals=array_column($b['proposal'],null,'art');
+        $changes=[];
+        foreach ($selected as $art=>$row) {
+            $change=revision_review_change($row,$proposals[$art],$inventory[$art],$mode);
+            if ($change!==null) $changes[]=$change;
+        }
+        // Preview is read-only. Bind the complete choice, live guards and delta to this owner session.
+        $payload=revision_publication_json([$b['id'],$b['version'],$mode,$reason,array_values($rows),$changes]);
+        $token=hash_hmac('sha256',$payload,session_id());
+        if ($action==='review-preview') return compact('token','changes');
+        if (!is_string($input['token']??null) || !hash_equals($token,$input['token'])) {
+            throw new DomainException('Данные изменились. Повторите предпросмотр.');
+        }
+        if (!$changes) throw new DomainException('Нет изменений для применения.');
+        $history=$db->prepare("INSERT INTO revision_publication_history(batch,art,at,actor,reason,mode,before_json,after_json)
+            VALUES(?,?,?,'owner',?,?,?,?)");
+        $at=gmdate('c');
+        foreach ($changes as $change) {
+            $art=$change['art'];
+            $previous=warehouse_catalog_document($db,'revisionPublicationFacts',$art);
+            $next=array_replace($previous,$change['after']);
+            foreach (['attributes','seo','prices'] as $map) {
+                if (isset($change['after'][$map])) {
+                    $next[$map]=array_replace($inventory[$art]['erp'][$map]??[],$change['after'][$map]);
+                }
+            }
+            stock_save_document($db,'revisionPublicationFacts',$art,$next);
+            $history->execute([$b['id'],$art,$at,$reason,$mode,revision_publication_json($change['before']),revision_publication_json($change['after'])]);
+            $rows[$art]['selected']=false;
+        }
+        // Only our committed documents have a new guard. Leave outstanding edits bound to their old snapshots.
+        $refreshed=revision_publication_inventory($db,$b['box']);
+        foreach ($changes as $change) {
+            $art=$change['art'];
+            $rows[$art]['guard']=$refreshed[$art]['guard']??'';
+        }
+    }
+    // A partial save or apply must not discard edits to other articles.
+    $rows=array_replace(array_column(revision_review_draft($db,$b['id']),null,'art'),$rows);
+    $draft=$db->prepare('INSERT INTO revision_publication_drafts(batch,rows_json) VALUES(?,?)
+        ON CONFLICT(batch) DO UPDATE SET rows_json=excluded.rows_json');
+    $draft->execute([$b['id'],revision_publication_json(array_values($rows))]);
+    $advance=$db->prepare('UPDATE revision_publications SET version=version+1,updated=? WHERE id=? AND version=?');
+    $advance->execute([gmdate('c'),$b['id'],$b['version']]);
+    if ($advance->rowCount()!==1) throw new DomainException('Версия партии изменилась.');
+    return revision_publication_load($db,$b['id']);
+}

@@ -1,0 +1,70 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use DomainException;
+use PDO;
+
+// Background reads and acknowledgements must not invalidate an open warehouse form.
+function viewGuard(PDO $db, int $now): array
+{
+    $seed = $db->query('SELECT seed FROM pilot_instance')->fetchColumn();
+    $revision = hash('sha256',$seed.$db->query('SELECT id FROM commands ORDER BY rowid DESC LIMIT 1')->fetchColumn());
+    return ['revision'=>$revision,'as_of'=>$now,'stamp'=>hash_hmac('sha256',"$revision:$now",$seed)];
+}
+
+function signature(array $command): string
+{
+    ksort($command);
+    return hash('sha256',json_encode($command,JSON_THROW_ON_ERROR));
+}
+
+// Serialize with dispatch: either the original has committed, or its key is
+// permanently closed. A late request cannot commit after a negative answer.
+function resolveReceipt(PDO $db, string $key, ?string $signature): array
+{
+    return stock_transaction($db, static function () use ($db,$key,$signature) {
+        $prior = one($db,'SELECT * FROM commands WHERE id=?',[$key]);
+        if (!$prior) {
+            sql($db,'INSERT OR IGNORE INTO closed_commands(id) VALUES(?)',[$key]);
+            return ['key'=>$key, 'applied'=>false];
+        }
+        if ($signature!==null && !hash_equals($prior['signature'],$signature)) {
+            throw new DomainException('Ключ относится к другой операции. Проверьте историю.');
+        }
+        return ['key'=>$key, 'applied'=>true, 'result'=>json_decode($prior['result'],true,flags:JSON_THROW_ON_ERROR)];
+    });
+}
+
+function runCommand(PDO $db, array $command, ?array $guard, callable $execute): array
+{
+    $key = field($command, 'key');
+    $action = field($command, 'action');
+    $signature = signature($command);
+    return stock_transaction($db, static function () use ($db,$key,$signature,$command,$action,$guard,$execute) {
+        $prior = one($db,'SELECT * FROM commands WHERE id=?',[$key]);
+        if ($prior) {
+            if (!hash_equals($prior['signature'],$signature)) {
+                throw new DomainException('Данные повторной операции отличаются от сохранённых.');
+            }
+            return json_decode($prior['result'],true,flags:JSON_THROW_ON_ERROR);
+        }
+        if ($guard !== null) {
+            $when = $guard['as_of'] ?? null;
+            $now = time();
+            $current = viewGuard($db,is_int($when) ? $when : $now);
+            if (!is_int($when) || $when > $now || $now-$when >= 10 ||
+                ($guard['revision'] ?? null) !== $current['revision'] ||
+                !is_string($guard['stamp'] ?? null) || !hash_equals($current['stamp'],$guard['stamp'])) {
+                throw new DomainException('Состояние склада изменилось или устарело. Сверьте данные и откройте операцию заново.');
+            }
+        }
+        if (one($db,'SELECT 1 FROM closed_commands WHERE id=?',[$key])) {
+            throw new DomainException('Операция уже закрыта без выполнения. Проверьте склад.');
+        }
+        $result = $execute($db,$command,$action);
+        sql($db,'INSERT INTO commands VALUES(?,?,?)',[$key,$signature,json_encode($result,JSON_THROW_ON_ERROR)]);
+        return $result;
+    });
+}

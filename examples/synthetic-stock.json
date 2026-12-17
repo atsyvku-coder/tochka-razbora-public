@@ -1,0 +1,85 @@
+{
+  "synthetic": true,
+  "prices": "TEST only",
+  "items": [
+    {
+      "article": "DEMO-01",
+      "pn": "AA-TEST-1",
+      "units": [
+        {
+          "qr": "FAKE-01",
+          "box": "Z901",
+          "verified": true,
+          "state": "reserved",
+          "reservation": "CASE-01"
+        },
+        {
+          "qr": "FAKE-02",
+          "box": "Z901",
+          "verified": true,
+          "state": "quarantine",
+          "hold": true
+        }
+      ],
+      "offers": [
+        {
+          "channel": "site",
+          "remote_available": 1
+        },
+        {
+          "channel": "ozon",
+          "remote_available": 0,
+          "reserved": 1
+        },
+        {
+          "channel": "avito",
+          "remote_available": 1
+        }
+      ],
+      "local_expected_available": 0
+    },
+    {
+      "article": "DEMO-02",
+      "pn": "AA-TEST-1",
+      "units": [
+        {
+          "qr": "FAKE-03",
+          "box": "Z902",
+          "verified": true,
+          "state": "free"
+        },
+        {
+          "qr": "FAKE-04",
+          "box": "Z902",
+          "verified": false,
+          "state": "unverified"
+        }
+      ],
+      "local_expected_available": 1
+    }
+  ],
+  "events": [
+    {
+      "event_id": "EVT-01",
+      "type": "reserve",
+      "order": "CASE-01",
+      "qr": "FAKE-01"
+    },
+    {
+      "event_id": "EVT-01",
+      "type": "reserve",
+      "order": "CASE-01",
+      "qr": "FAKE-01"
+    },
+    {
+      "event_id": "EVT-02",
+      "type": "return_expected",
+      "qr": "FAKE-02"
+    }
+  ],
+  "tests": [
+    "One event replay. Do not double reserve.",
+    "Do not restore the pending return.",
+    "Never join different articles by a similar PN alone."
+  ]
+}

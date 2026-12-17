@@ -1,0 +1,171 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use DomainException;
+use PDO;
+
+// The command, its movements and the affected stock targets share one write transaction.
+function movement(PDO $db, ?string $unit, string $kind, string $note = '', ?string $order = null): void
+{
+    sql($db, 'INSERT INTO movements(unit_id, kind, note, created_at, order_id) VALUES(?,?,?,?,?)',
+        [$unit, $kind, $note, time(), $order]);
+}
+
+function scanId(array $command, string $key): string
+{
+    $code = field($command, $key, 132);
+    $prefix = $key === 'box_id' ? 'TR1P' : 'TR1U';
+    return str_starts_with($code, $prefix) ? substr($code, 4) : $code;
+}
+
+function warehouseBox(PDO $db, array $command): string
+{
+    $id = scanId($command, 'box_id');
+    $box = one($db, 'SELECT * FROM boxes WHERE id=?', [$id]);
+    if (!$box) {
+        throw new DomainException('Коробка не найдена. Проверьте адрес.');
+    }
+    if (!empty($box['is_inspection'])) {
+        throw new DomainException('Выберите обычную коробку. Здесь хранятся непроверенные возвраты.');
+    }
+    return $id;
+}
+
+function boxTitle(PDO $db, string $title, string $except = ''): string
+{
+    $title = trim(preg_replace('/\s+/u', ' ', $title));
+    if ($title === '') throw new DomainException('Введите название коробки.');
+    $used = sql($db, 'SELECT title FROM boxes WHERE id<>?', [$except])->fetchAll(PDO::FETCH_COLUMN);
+    $normalize = static fn($name)=>str_replace('ё','е',mb_strtolower($name));
+    $used = array_flip(array_map($normalize, $used));
+    $name = $title;
+    // Keep names unambiguous in the combined name / scanner field, including future IDs.
+    for ($i=2; isset($used[$normalize($name)]) || preg_match('/^(?:B\d+|(?:TR1P)?BOX-\d+|TR1UDEMO-\d+)$/iD', $name); ++$i) {
+        $suffix = " ($i)";
+        $name = rtrim(mb_substr($title, 0, 120-mb_strlen($suffix))).$suffix;
+    }
+    return $name;
+}
+
+function upgradeBoxes(PDO $db): void
+{
+    $db->exec('ALTER TABLE boxes ADD COLUMN is_inspection INTEGER NOT NULL DEFAULT 0;
+        CREATE UNIQUE INDEX inspection_box ON boxes(is_inspection) WHERE is_inspection=1');
+    // Disambiguate old duplicate display names without touching any QR or reference.
+    foreach ($db->query('SELECT * FROM boxes ORDER BY rowid DESC')->fetchAll() as $box) {
+        $title = $box['id'] === 'BOX-001' && $box['title'] === 'HP · Динамики' ? 'HP — Динамики' : $box['title'];
+        $title = boxTitle($db, $title, $box['id']);
+        if ($title !== $box['title']) sql($db,'UPDATE boxes SET title=? WHERE id=?',[$title,$box['id']]);
+    }
+    $inspection = warehouse($db, ['action'=>'create_box','title'=>'Возвраты — на проверку']);
+    sql($db, 'UPDATE boxes SET is_inspection=1 WHERE id=?', [$inspection['box_id']]);
+}
+
+function inspectedCondition(array $command): string
+{
+    // Missing inspection data must never silently clear a known defect.
+    if (!is_string($command['defect'] ?? null)) {
+        throw new DomainException('Проверьте состояние детали.');
+    }
+    return field($command, 'defect', 300, false);
+}
+
+function intakeUnit(PDO $db, array $command, ?string $identity=null): array
+{
+    $box = warehouseBox($db, $command);
+    $source = field($command, 'source', 200, false);
+    $defect = field($command, 'defect', 300, false);
+    if ($command['action'] === 'create_item') {
+        $title = field($command, 'title', 160);
+        $pn = field($command, 'pn', 128, false);
+        // Pilot numbering only. Existing articles are always kept verbatim.
+        $last = sql($db, 'SELECT MAX(CAST(art AS INTEGER)) FROM items')->fetchColumn();
+        $art = (string)(max(99000, (int)$last) + 1);
+        sql($db, 'INSERT INTO items(art, title, pn) VALUES(?,?,?)', [$art, $title, $pn]);
+    } else {
+        $art = field($command, 'art');
+        if (!one($db, 'SELECT art FROM items WHERE art=?', [$art])) {
+            throw new DomainException('Артикул не найден. Проверьте выбранный товар.');
+        }
+    }
+
+    $next = sql($db, 'SELECT count(*) + 1 FROM units')->fetchColumn();
+    $id = $identity ?? sprintf('DEMO-%03d', $next);
+    sql($db, "INSERT INTO units(id, art, box_id, status, defect, source) VALUES(?,?,?,'free',?,?)",
+        [$id, $art, $box, $defect, $source]);
+    movement($db, $id, $command['action'], implode(' · ', array_filter([$box, $source, $defect], 'strlen')));
+    return ['art' => $art, 'unit_id' => $id];
+}
+
+function warehouse(PDO $db, array $command): array
+{
+    $action = $command['action'];
+    if ($action === 'create_box') {
+        $title = boxTitle($db, field($command, 'title', 120));
+        $next = sql($db, 'SELECT coalesce(max(CAST(substr(id,5) AS INTEGER)),0)+1 FROM boxes')->fetchColumn();
+        while (one($db, 'SELECT id FROM boxes WHERE code=?', [sprintf('B%03d', $next)])) ++$next;
+        $id = sprintf('BOX-%03d', $next);
+        sql($db, 'INSERT INTO boxes(id, code, title) VALUES(?,?,?)', [$id, sprintf('B%03d', $next), $title]);
+        return ['box_id' => $id];
+    }
+    if ($action === 'rename_box') {
+        $id = scanId($command, 'box_id');
+        $title = boxTitle($db, field($command, 'title', 120), $id);
+        $change = sql($db, 'UPDATE boxes SET title=? WHERE id=?', [$title,$id]);
+        if (!$change->rowCount()) throw new DomainException('Коробка не найдена.');
+        return ['box_id'=>$id];
+    }
+    if ($action === 'add_unit' || $action === 'create_item') {
+        return intakeUnit($db, $command);
+    }
+
+    $id = scanId($command, 'unit_id');
+    $unit = one($db, 'SELECT * FROM units WHERE id=?', [$id]);
+    if (!$unit) {
+        throw new DomainException('Экземпляр не найден. Проверьте QR детали.');
+    }
+    $result = ['art' => $unit['art'], 'unit_id' => $id];
+    if ($action === 'check') {
+        if ($unit['box_id'] !== warehouseBox($db, $command)) {
+            throw new DomainException('Эта деталь числится в другой коробке.');
+        }
+        if (!in_array($unit['status'], ['free', 'reserved'], true)) {
+            throw new DomainException('По учёту детали сейчас нет в коробке. Проверьте историю движения.');
+        }
+        if ($unit['checked_at'] === null) {
+            sql($db, 'UPDATE units SET checked_at=?, version=version+1 WHERE id=?', [time(), $id]);
+            movement($db, $id, $action, $unit['box_id']);
+        }
+        return $result;
+    }
+
+    if (($command['version'] ?? null) !== $unit['version']) {
+        throw new DomainException('Данные детали изменились. Обновите список и проверьте QR.');
+    }
+    if ($unit['status'] !== 'free' || $unit['order_id'] !== null) {
+        throw new DomainException('Для этой операции нужен свободный экземпляр.');
+    }
+    if ($action === 'move') {
+        $box = warehouseBox($db, $command);
+        if ($box === $unit['box_id']) return $result;
+        sql($db, 'UPDATE units SET box_id=?, checked_at=NULL, version=version+1 WHERE id=?', [$box, $id]);
+        $note = $unit['box_id'] . ' → ' . $box;
+    } elseif ($action === 'condition') {
+        $defect = inspectedCondition($command);
+        if ($defect === $unit['defect']) return $result;
+        sql($db, 'UPDATE units SET defect=?, version=version+1 WHERE id=?', [$defect, $id]);
+        $note = $defect === '' ? 'Исправен' : $defect;
+    } else {
+        $status = match ($action) {
+            'repair' => 'repair',
+            'writeoff' => 'written_off',
+            default => throw new DomainException('Неизвестная складская операция.'),
+        };
+        $note = field($command, 'note', 300, false);
+        sql($db, 'UPDATE units SET status=?, checked_at=NULL, version=version+1 WHERE id=?', [$status, $id]);
+    }
+    movement($db, $id, $action, $note);
+    return $result;
+}

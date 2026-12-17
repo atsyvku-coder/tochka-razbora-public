@@ -1,0 +1,127 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild\Pilot;
+
+use PDO;
+use function Rebuild\{connect,eligible,one,orders,schema,upgradeReturns};
+
+require_once dirname(__DIR__).'/src/database.php';
+require_once dirname(__DIR__).'/src/warehouse.php';
+require_once dirname(__DIR__).'/src/orders.php';
+
+// Only the confirmed, saleable QR pool is copied. The source connection is used for SELECTs only.
+function forecastCopy(PDO $source): PDO
+{
+    $copy = connect(':memory:');
+    $copy->exec('PRAGMA temp_store=MEMORY');
+    schema($copy);
+    upgradeReturns($copy);
+    $copy->exec("INSERT INTO boxes VALUES('pool','pool','')");
+    $item = $copy->prepare("INSERT INTO items VALUES(?,'','')");
+    $unit = $copy->prepare("INSERT INTO units(id,art,box_id,status) VALUES(?,?,'pool','free')");
+    $rows = $source->query('SELECT i.art,s.id FROM items i LEFT JOIN pilot_stock s
+        ON s.art=i.art AND s.available=1 AND s.confirmed_at IS NOT NULL AND s.hold=0 ORDER BY i.art');
+    $last = null;
+    foreach ($rows as $row) {
+        if ($last!==$row['art']) {
+            $last = $row['art'];
+            $item->execute([$last]);
+        }
+        // Keep one stable string key per QR even for an all-numeric identifier.
+        if ($row['id']!==null) $unit->execute(['qr-'.$row['id'],$row['art']]);
+    }
+    // importOrder needs a local reference for the SKU. No actual channel bindings or jobs.
+    $copy->exec("INSERT INTO listings(id,art,channel,account,external_id,warehouse,sku,offer)
+        SELECT art,art,'forecast','forecast',art,'pool',art,art FROM items");
+    return $copy;
+}
+
+function forecastKey(array $row): string
+{
+    // The core uses one order per SKU, even if a channel sends multiple lines under one number.
+    return hash('sha256',json_encode([$row['channel'],$row['reference'],$row['art']],JSON_THROW_ON_ERROR));
+}
+
+function forecastEvent(PDO $copy, array $event, string $key, array &$skip): string
+{
+    $kind = $event['kind'];
+    $qty = $event['qty'];
+    if (!in_array($kind,['reserve','cancel','shipped','return'],true)) {
+        return 'Статус не распознан. Остаток без изменений.';
+    }
+    $order = one($copy,"SELECT * FROM orders WHERE channel='forecast' AND account='forecast' AND external_id=?",[$key]);
+    if (!$order && in_array($kind,['cancel','return'],true)) {
+        // A late duplicate of the original order must not create a new reservation.
+        return $skip[$key] = $kind==='cancel'
+            ? 'Отмена без связанного резерва. Остаток без изменений.'
+            : 'Возврат без связанной отгрузки. До получения и проверки остаток не увеличится.';
+    }
+    if (!$order && $kind==='shipped' && !is_int($event['at'])) {
+        return 'Нет даты отгрузки. Нужна сверка со снимком.';
+    }
+    if (!$order) {
+        if (!is_int($qty) || $qty<1 || $qty>999999) return 'Для резерва нужно точное количество.';
+        $result = orders($copy,['action'=>'import_order','listing_id'=>$event['art'],'external_id'=>$key,'qty'=>$qty]);
+        $order = one($copy,'SELECT * FROM orders WHERE id=?',[$result['order_id']]);
+        if ($order['state']==='conflict') return 'Недостаточно доступных экземпляров. Резерв не создан.';
+        if ($kind==='reserve') return 'Возможен резерв на весь заказ.';
+    } elseif ($qty!==null && $qty!==$order['qty']) {
+        if ($kind==='shipped' || $kind==='return') $skip[$key] = 'До сверки количества резерв сохраняется.';
+        return 'Количество расходится с заказом. Нужна сверка.';
+    }
+    $state = $order['state'];
+    if ($state==='conflict') return 'Заказ без резерва из-за нехватки деталей.';
+    if ($state==='cancelled') return 'Заказ уже отменён. Новый резерв не нужен.';
+    if ($state==='returning') return 'Возврат уже ожидается. Остаток без изменений.';
+    if ($kind==='reserve') return 'Заказ уже учтён. Повторный резерв не нужен.';
+    $id = $order['id'];
+    if ($kind==='cancel') {
+        orders($copy,['action'=>'cancel','order_id'=>$id]);
+        return $state==='shipped'
+            ? 'Отмена после отгрузки. Ожидается возврат без увеличения остатка.'
+            : 'Можно снять резерв этого заказа.';
+    }
+    if ($state==='reserved') {
+        foreach (json_decode($order['units'],true,flags:JSON_THROW_ON_ERROR) as $unit) {
+            orders($copy,['action'=>'pick','order_id'=>$id,'unit_id'=>$unit]);
+        }
+        orders($copy,['action'=>'ship','order_id'=>$id]);
+    }
+    if ($kind==='shipped') return $state==='shipped' ? 'Отгрузка уже учтена.' : 'Отгрузка из резерва заказа.';
+    orders($copy,['action'=>'request_return','order_id'=>$id]);
+    return 'Ожидается возврат. Остаток не увеличится до получения и осмотра.';
+}
+
+function forecast(PDO $db, array $events): array
+{
+    $copy = forecastCopy($db);
+    $targets = $copy->query('SELECT i.art,count(u.id) FROM items i LEFT JOIN units u ON u.art=i.art
+        GROUP BY i.art')->fetchAll(PDO::FETCH_KEY_PAIR);
+    $cutoff = strtotime((string)$db->query('SELECT snapshot_at FROM pilot_snapshot')->fetchColumn());
+    $skip = [];
+    foreach ($db->query('SELECT channel,reference,art FROM pilot_orders') as $order) {
+        $skip[forecastKey($order)] = 'Заказ есть в снимке. Повторная обработка исключена.';
+    }
+    $rows = [];
+    foreach ($events as $event) {
+        $art = $event['art'];
+        $before = $after = $targets[$art] ?? null;
+        $key = forecastKey($event);
+        if ($before===null) {
+            $summary = 'Артикул не найден в пилоте.';
+        } elseif (!in_array($event['channel'],['site','avito','ozon'],true) || trim($event['reference'])==='') {
+            $summary = 'Не удалось однозначно определить заказ.';
+        } elseif (isset($skip[$key])) {
+            $summary = $skip[$key];
+        } elseif ($cutoff===false || ($event['at']!==null && $event['at']<=$cutoff)) {
+            $summary = 'Дата события не подтверждает изменение после снимка.';
+            if ($event['kind']!=='unknown') $skip[$key] = 'Заказ уже существовал на дату снимка. Нужна сверка.';
+        } else {
+            $summary = forecastEvent($copy,$event,$key,$skip);
+            $targets[$art] = $after = count(eligible($copy,['art'=>$art,'unit_id'=>null]));
+        }
+        $rows[] = compact('summary','before','after') + $event;
+    }
+    return compact('rows','targets');
+}

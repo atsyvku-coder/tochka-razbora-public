@@ -1,0 +1,42 @@
+<?php
+declare(strict_types=1);
+
+namespace Rebuild;
+
+use DomainException;
+use RuntimeException;
+
+interface Channel
+{
+    /** A fresh independent reading: card identity, free quantity, reserved, purchasable. */
+    public function read(array $listing): array;
+
+    /** Acceptance of a stock request is not a reading. Throw on missing receipt. */
+    public function send(array $listing, int $quantity): void;
+}
+
+final class IdentityConflict extends DomainException {}
+final class Unavailable extends RuntimeException {}
+
+const OZON_ACCOUNT = '9900001';
+
+function verifyIdentity(array $listing, array $card): void
+{
+    $keys = ['channel','account','external_id','art','unit_id','offer'];
+    if ($listing['channel'] === 'ozon') {
+        $keys = [...$keys,'warehouse','sku'];
+        if ($listing['account'] !== OZON_ACCOUNT || $listing['offer'] !== $listing['art'] || $listing['unit_id'] !== null) {
+            throw new IdentityConflict('Не подтверждены магазин или артикул Ozon.');
+        }
+    }
+    foreach ($keys as $key) {
+        if (!array_key_exists($key, $card) || $card[$key] !== $listing[$key] ||
+            ($key !== 'unit_id' && trim((string)$listing[$key]) === '')) {
+            throw new IdentityConflict('Идентификаторы карточки не совпадают. Проверьте привязку.');
+        }
+    }
+    // Avito adapters must resolve the article from explicit seller evidence.
+    if ($listing['channel'] === 'avito' && !in_array($card['origin'] ?? null, ['description','autoload'], true)) {
+        throw new IdentityConflict('Авито не подтвердило артикул объявления.');
+    }
+}
